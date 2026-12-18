@@ -219,6 +219,7 @@ const fmtT = ms => { const s = Math.max(0, Math.round(ms / 1000)); return Math.f
 /* ============ stato ============ */
 const REDIRECT = location.origin + location.pathname.replace(/index\.html$/, '');
 const SCOPES = 'user-top-read user-read-recently-played user-library-read user-read-playback-state user-read-currently-playing user-modify-playback-state';
+const GROQ_DEFAULT = 'openai/gpt-oss-120b';   // Llama 3.3 70B su Groq ora è solo Enterprise
 const MIX_SIZE = 26;      // brani richiesti all'IA (alcuni vengono scartati se non esistono su Spotify)
 const MIX_KEEP = 20;      // brani tenuti nel mix
 
@@ -324,11 +325,11 @@ async function buildProfile(force){
   [aS, aM, aL].forEach(x => items(x).forEach(a => ka.add(norm(a.name))));
   const p = { ts: Date.now(),
     genres: Object.entries(gc).sort((a, b) => b[1] - a[1]).slice(0, 14).map(e => e[0]),
-    artistsAll: uniq([...names(aL), ...names(aM)]).slice(0, 45),
-    artistsNow: names(aS).slice(0, 25),
-    albums: Object.entries(ac).sort((a, b) => b[1] - a[1]).slice(0, 12).map(e => e[0]),
-    tracks: uniq(allT.map(fmt)).slice(0, 40),
-    recent: uniq(recT.map(fmt)).slice(0, 20),
+    artistsAll: uniq([...names(aL), ...names(aM)]).slice(0, 35),
+    artistsNow: names(aS).slice(0, 20),
+    albums: Object.entries(ac).sort((a, b) => b[1] - a[1]).slice(0, 8).map(e => e[0]),
+    tracks: uniq(allT.map(fmt)).slice(0, 28),
+    recent: uniq(recT.map(fmt)).slice(0, 12),
     knownArtists: [...ka], knownTracks: [...kt] };
   store.set('dj.profile', p);
   return hydrate(p);
@@ -350,7 +351,7 @@ function buildPrompt(reason, hint, extraAvoid){
   const skips = fb.filter(f => f.s === 'skip').slice(-10).map(f => f.artist + ' - ' + f.title + ' [' + f.kind + ']');
   const fulls = fb.filter(f => f.s === 'full').slice(-8).map(f => f.artist + ' - ' + f.title);
   const prev = st.history.slice(-5).map(h => h.vibe).filter(Boolean);
-  const avoid = st.recent.slice(-70).map(r => r.n).concat(extraAvoid || []);
+  const avoid = st.recent.slice(-40).map(r => r.n).concat(extraAvoid || []);
   const disc = Math.round(MIX_SIZE * cfg.novelty / 100);
   const known = Math.round((MIX_SIZE - disc) * 0.55);
   const fam = MIX_SIZE - disc - known;
@@ -413,19 +414,30 @@ async function callLLM(system, user){
     if(!r.ok) throw new Error('Gemini: ' + ((j.error && j.error.message) || r.status));
     return ((((j.candidates || [])[0] || {}).content || {}).parts || []).map(p => p.text || '').join('');
   }
-  const base = cfg.provider === 'groq' ? 'https://api.groq.com/openai/v1' : (cfg.baseUrl || '').replace(/\/+$/, '');
+  const groq = cfg.provider === 'groq';
+  const base = groq ? 'https://api.groq.com/openai/v1' : (cfg.baseUrl || '').replace(/\/+$/, '');
   if(!base) throw new Error('Manca l’indirizzo base dell’API IA');
-  const model = cfg.model || (cfg.provider === 'groq' ? 'llama-3.3-70b-versatile' : '');
+  const model = cfg.model || (groq ? GROQ_DEFAULT : '');
   if(!model) throw new Error('Scrivi il nome del modello nelle impostazioni');
-  const body = { model, temperature: 1, max_tokens: 3000, messages:[{ role:'system', content: system }, { role:'user', content: user }] };
-  if(cfg.provider === 'groq') body.response_format = { type:'json_object' };
+  const body = { model, temperature: 0.9, messages:[{ role:'system', content: system }, { role:'user', content: user }] };
+  if(groq){
+    body.max_completion_tokens = 3500;
+    body.response_format = { type:'json_object' };
+    if(/gpt-oss/.test(model)){ body.reasoning_effort = 'low'; body.include_reasoning = false; }   // ragiona poco: più veloce e meno token
+    else if(/qwen3/.test(model)){ body.reasoning_effort = 'none'; }
+  }else{
+    body.max_tokens = 3500;
+  }
   const r = await fetch(base + '/chat/completions', { method:'POST', headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + cfg.apiKey }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
   if(!r.ok){
     const m = (j.error && (j.error.message || j.error)) || r.status;
-    throw new Error(r.status === 429 ? 'Limite gratuito dell’IA raggiunto: riprova tra un minuto' : 'IA: ' + m);
+    if(r.status === 429){ const e = new Error('Limite gratuito dell’IA raggiunto'); e.rate = true; e.wait = Math.min(+r.headers.get('retry-after') || 20, 45); throw e; }
+    if(groq && (r.status === 404 || r.status === 400) && /model/i.test(String(m))) throw new Error('Modello non disponibile sul tuo account Groq. Nelle impostazioni scrivi ' + GROQ_DEFAULT + ' oppure svuota il campo Modello.');
+    throw new Error('IA: ' + m);
   }
-  return (((j.choices || [])[0] || {}).message || {}).content || '';
+  const msg = ((j.choices || [])[0] || {}).message || {};
+  return msg.content || '';
 }
 
 async function askDJ(reason, hint, extraAvoid){
@@ -434,7 +446,11 @@ async function askDJ(reason, hint, extraAvoid){
     try{
       const d = parseJSON(await callLLM(SYSTEM, prompt));
       if(Array.isArray(d.tracks) && d.tracks.length) return d;
-    }catch(e){ if(i === 1 || /Limite|chiave|Manca|Scrivi/.test(e.message)) throw e; }
+    }catch(e){
+      if(e.rate && i === 0){ status('Limite gratuito dell’IA: aspetto ' + e.wait + ' secondi…'); await sleep(e.wait * 1000); continue; }
+      if(e.rate) throw new Error('Limite gratuito dell’IA raggiunto: riprova tra un minuto');
+      if(i === 1 || /chiave|Manca|Scrivi|Modello/.test(e.message)) throw e;
+    }
   }
   throw new Error('Il DJ non ha risposto bene. Riprova.');
 }
@@ -762,7 +778,7 @@ function render(){ renderConn(); renderSetup(); renderPlatter(); renderNow(); re
 
 /* ============ impostazioni ============ */
 const PROV = {
-  groq:   { help:'Chiave gratuita su console.groq.com/keys (senza carta). Modello consigliato: llama-3.3-70b-versatile.', model:'llama-3.3-70b-versatile' },
+  groq:   { help:'Chiave gratuita su console.groq.com/keys (senza carta). Modello consigliato: openai/gpt-oss-120b. Il piano gratuito permette circa un mix al minuto.', model:'openai/gpt-oss-120b' },
   gemini: { help:'Chiave gratuita su aistudio.google.com/apikey. Modello consigliato: gemini-2.5-flash. Il piano gratuito ha limiti giornalieri.', model:'gemini-2.5-flash' },
   custom: { help:'Qualsiasi servizio con API compatibile OpenAI (OpenRouter, Mistral, Cerebras…): serve indirizzo base, chiave e modello.', model:'nome del modello' }
 };
