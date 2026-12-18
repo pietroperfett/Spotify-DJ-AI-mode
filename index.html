@@ -1,0 +1,809 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<title>DJ</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2B2FD9">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="DJ">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="icon" href="icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --blue:#2B2FD9; --ink:#0C0D45; --ink2:#181A6B; --paper:#EEEBFF; --muted:#BDBAF7;
+  --pink:#FF5FA2; --lemon:#E8FF6B;
+  --display:'Unbounded','Arial Rounded MT Bold',system-ui,sans-serif;
+  --body:'Instrument Sans',system-ui,-apple-system,'Segoe UI',sans-serif;
+}
+*{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent}
+html{background:var(--blue)}
+body{background:var(--blue);color:var(--paper);font-family:var(--body);font-size:16px;line-height:1.45;min-height:100dvh;
+  padding:calc(env(safe-area-inset-top) + 14px) 18px calc(env(safe-area-inset-bottom) + 40px);overflow-x:hidden}
+.wrap{max-width:460px;margin:0 auto}
+[hidden]{display:none!important}
+:focus-visible{outline:3px solid var(--lemon);outline-offset:3px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+
+header{display:flex;align-items:center;gap:12px}
+h1{font-family:var(--display);font-weight:700;font-size:28px;letter-spacing:-.02em}
+.conn{margin-left:auto;font-size:13px;color:var(--muted);display:flex;align-items:center;gap:6px;min-width:0}
+.conn span.t{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted);flex:none}
+.dot.on{background:var(--lemon)}
+.icon{width:40px;height:40px;border-radius:50%;border:1px solid rgba(238,235,255,.35);background:transparent;color:var(--paper);display:grid;place-items:center;cursor:pointer;flex:none}
+
+.btn{font:600 15px var(--body);border:0;border-radius:999px;padding:12px 20px;background:var(--pink);color:var(--ink);cursor:pointer}
+.btn.ghost{background:transparent;color:var(--paper);border:1px solid rgba(238,235,255,.4)}
+.btn.small{padding:8px 14px;font-size:14px}
+.btn:disabled{opacity:.5}
+
+#setup{background:var(--ink);border-radius:22px;padding:18px 18px 20px;margin-top:18px}
+#setup h2{font-family:var(--display);font-weight:500;font-size:17px;margin-bottom:10px}
+#setup ol{list-style:none;padding:0;display:grid;gap:12px;counter-reset:s}
+#setup li{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;counter-increment:s}
+#setup li::before{content:counter(s);font-family:var(--display);font-weight:700;font-size:13px;width:26px;height:26px;border-radius:50%;display:grid;place-items:center;border:1.5px solid var(--muted);grid-row:span 2}
+#setup li.ok::before{content:"✓";background:var(--lemon);color:var(--ink);border-color:var(--lemon)}
+#setup li b{font-weight:600}
+#setup li span{color:var(--muted);font-size:14px}
+#setup .row{display:flex;gap:10px;margin-top:16px;flex-wrap:wrap}
+
+.deck{text-align:center}
+.platter{position:relative;display:block;width:min(76vw,300px);aspect-ratio:1;margin:22px auto 14px;padding:0;border:0;border-radius:50%;background:var(--ink);cursor:pointer;transition:transform .15s}
+.platter:active{transform:scale(.97)}
+.grooves,.sheen{position:absolute;inset:0;border-radius:50%}
+.grooves{background:repeating-radial-gradient(circle,transparent 0 6px,rgba(238,235,255,.08) 6px 7px)}
+.sheen{background:conic-gradient(from 0deg,transparent 0 18%,rgba(238,235,255,.14) 25%,transparent 32% 68%,rgba(238,235,255,.14) 75%,transparent 82%)}
+.platter.spin .sheen{animation:spin 7s linear infinite}
+.platter.load .sheen{animation:spin 1.5s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.label{position:absolute;inset:30%;border-radius:50%;background:var(--pink);color:var(--ink);display:grid;place-items:center;text-align:center;
+  font-family:var(--display);font-weight:700;font-size:clamp(11px,3.6vw,15px);line-height:1.2;padding:6%}
+#status{min-height:22px;font-size:14px;color:var(--lemon)}
+#setTitle{font-family:var(--display);font-weight:700;font-size:21px;letter-spacing:-.01em;line-height:1.2;margin-top:6px}
+#intro{color:var(--muted);max-width:36ch;margin:8px auto 0}
+.hint{display:block;margin:18px auto 0;max-width:340px}
+.hint input{width:100%;font:400 16px var(--body);color:var(--paper);background:transparent;border:0;border-bottom:1.5px solid rgba(238,235,255,.4);padding:8px 2px;text-align:center;border-radius:0}
+.hint input::placeholder{color:var(--muted);opacity:.8}
+
+#banner:not(:empty){background:var(--lemon);color:var(--ink);border-radius:18px;padding:14px 16px;margin-top:18px}
+#banner p{font-weight:500;margin-bottom:10px}
+#banner .row{display:flex;gap:10px;flex-wrap:wrap}
+#banner .btn{background:var(--ink);color:var(--paper)}
+#banner .btn.ghost{background:transparent;color:var(--ink);border-color:rgba(12,13,69,.5)}
+#banner a.btn{text-decoration:none;display:inline-block}
+
+#now{background:var(--ink);border-radius:22px;padding:14px;margin-top:22px}
+.np{display:grid;grid-template-columns:76px 1fr;gap:14px;align-items:center}
+.np img,.np .ph{width:76px;height:76px;border-radius:10px;background:var(--ink2);object-fit:cover}
+.np b{display:block;font-weight:600;font-size:17px;line-height:1.25}
+.np .ar{color:var(--muted);font-size:14px}
+.np .why{color:var(--muted);font-size:13px;margin-top:4px}
+.bar{height:4px;border-radius:2px;background:rgba(238,235,255,.18);margin:14px 2px 6px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--pink)}
+.tm{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);padding:0 2px}
+.ctrl{display:flex;gap:10px;margin-top:12px}
+.ctrl .btn{flex:1}
+
+#queue{margin-top:26px}
+.mixhead h3{font-family:var(--display);font-weight:500;font-size:16px}
+.mixhead p{color:var(--muted);font-size:13px;margin:2px 0 10px}
+.tracks{list-style:none;padding:0}
+.tracks li.t{display:grid;grid-template-columns:44px 1fr auto;gap:12px;align-items:center;padding:9px 8px 9px 10px;border-radius:14px;cursor:pointer;border-left:3px solid transparent}
+.tracks li.t img{width:44px;height:44px;border-radius:8px;background:var(--ink2);object-fit:cover}
+.tracks li.t .m{min-width:0}
+.tracks li.t b{display:block;font-weight:500;font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tracks li.t .a{display:block;color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tracks li.cur{background:var(--ink);border-left-color:var(--pink)}
+.tracks li.past{opacity:.5}
+.tracks li.skipped b{text-decoration:line-through}
+.tracks li.sec{padding:16px 4px 6px;font-family:var(--display);font-size:13px;color:var(--lemon)}
+.tag{font-size:12px;font-weight:600;border-radius:999px;padding:3px 10px;white-space:nowrap}
+.k-known{border:1px solid var(--muted);color:var(--paper)}
+.k-familiar{background:var(--lemon);color:var(--ink)}
+.k-discovery{background:var(--pink);color:var(--ink)}
+
+dialog{border:0;border-radius:22px;background:var(--ink);color:var(--paper);width:min(92vw,460px);max-height:88dvh;padding:20px;margin:auto}
+dialog::backdrop{background:rgba(5,6,30,.72)}
+dialog h2{font-family:var(--display);font-weight:500;font-size:18px;margin-bottom:4px}
+dialog h3{font-family:var(--display);font-weight:500;font-size:14px;margin:22px 0 8px}
+dialog p.h{color:var(--muted);font-size:13px;margin:4px 0 8px}
+dialog a{color:var(--lemon)}
+.f{display:block;margin:10px 0 0;font-size:13px;color:var(--muted)}
+.f input,.f select{display:block;width:100%;margin-top:4px;font:400 16px var(--body);color:var(--paper);background:rgba(238,235,255,.08);border:1px solid rgba(238,235,255,.25);border-radius:12px;padding:11px 12px}
+.f select option{color:#000}
+.f input[type=range]{padding:0;accent-color:var(--pink)}
+.chk{display:flex;gap:10px;align-items:center;margin-top:14px;font-size:15px}
+.chk input{width:20px;height:20px;accent-color:var(--pink)}
+.rowb{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
+
+#toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 22px);transform:translateX(-50%);background:var(--paper);color:var(--ink);font-weight:500;font-size:14px;
+  padding:10px 16px;border-radius:999px;max-width:88vw;text-align:center;opacity:0;pointer-events:none;transition:opacity .2s;z-index:50}
+#toast.on{opacity:1}
+@media (prefers-reduced-motion:reduce){.platter.spin .sheen,.platter.load .sheen{animation:none}.platter,#toast{transition:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>DJ</h1>
+    <div class="conn"><i class="dot" id="dot"></i><span class="t" id="conn"></span></div>
+    <button class="icon" id="openSettings" aria-label="Impostazioni">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
+    </button>
+  </header>
+
+  <section id="setup" hidden></section>
+
+  <section class="deck">
+    <button class="platter" id="platter" aria-label="Fai partire il DJ">
+      <span class="grooves"></span><span class="sheen"></span>
+      <span class="label" id="platterText">Fai partire il DJ</span>
+    </button>
+    <p id="status" role="status" aria-live="polite"></p>
+    <h2 id="setTitle"></h2>
+    <p id="intro"></p>
+    <label class="hint"><span class="sr">Indicazione facoltativa per il DJ</span>
+      <input id="hint" type="text" maxlength="120" autocomplete="off" placeholder="Vuoi guidare il DJ? Es. più ritmo, solo italiano">
+    </label>
+  </section>
+
+  <div id="banner"></div>
+  <section id="now" hidden></section>
+  <section id="queue" hidden></section>
+</div>
+
+<dialog id="settings">
+  <h2>Impostazioni</h2>
+  <p class="h">Tutto resta salvato solo su questo telefono.</p>
+
+  <h3>Spotify</h3>
+  <p class="h">Crea una app gratuita su <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a> e usa questo indirizzo come Redirect URI (identico, con lo slash finale).</p>
+  <label class="f">Redirect URI<input id="fRedirect" readonly></label>
+  <div class="rowb"><button class="btn ghost small" id="copyRedirect">Copia indirizzo</button></div>
+  <label class="f">Client ID<input id="fClient" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="32 caratteri"></label>
+  <div class="rowb">
+    <button class="btn small" id="btnLogin">Collega Spotify</button>
+    <button class="btn ghost small" id="btnLogout">Scollega</button>
+  </div>
+
+  <h3>IA gratuita</h3>
+  <label class="f">Servizio
+    <select id="fProv">
+      <option value="groq">Groq (consigliato)</option>
+      <option value="gemini">Google Gemini</option>
+      <option value="custom">Altro, compatibile OpenAI</option>
+    </select>
+  </label>
+  <p class="h" id="provHelp"></p>
+  <label class="f">Chiave API<input id="fKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+  <label class="f">Modello<input id="fModel" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+  <label class="f" id="baseRow" hidden>Indirizzo base API<input id="fBase" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://openrouter.ai/api/v1"></label>
+
+  <h3>Il tuo DJ</h3>
+  <label class="f">Quante scoperte: <b id="novOut"></b><input id="fNov" type="range" min="10" max="70" step="5"></label>
+  <label class="chk"><input id="fAuto" type="checkbox"> Continua da solo quando il mix sta finendo</label>
+  <div class="rowb">
+    <button class="btn ghost small" id="btnProfile">Rileggi i miei gusti</button>
+    <button class="btn ghost small" id="btnReset">Azzera cronologia DJ</button>
+  </div>
+
+  <div class="rowb" style="margin-top:22px"><button class="btn" id="closeSettings">Fatto</button></div>
+</dialog>
+<div id="toast" role="status"></div>
+
+<script>
+'use strict';
+/* ============ utilità ============ */
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const store = {
+  get(k, d){ try{ const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; }catch{ return d; } },
+  set(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch{} },
+  del(k){ try{ localStorage.removeItem(k); }catch{} }
+};
+const norm = s => String(s || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/&/g, ' and ').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const cleanTitle = t => String(t || '')
+  .replace(/\s*[\(\[][^\)\]]*(remaster|version|feat|ft\.|live|mono|stereo|edit|bonus|deluxe)[^\)\]]*[\)\]]/ig, '')
+  .replace(/\s+-\s+[^-]*(remaster|version|mono|stereo|edit|single)[^-]*$/i, '').trim();
+const tkey = (artist, title) => norm(artist) + '|' + norm(cleanTitle(title));
+const fmtT = ms => { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
+
+/* ============ stato ============ */
+const REDIRECT = location.origin + location.pathname.replace(/index\.html$/, '');
+const SCOPES = 'user-top-read user-read-recently-played user-library-read user-read-playback-state user-read-currently-playing user-modify-playback-state';
+const MIX_SIZE = 26;      // brani richiesti all'IA (alcuni vengono scartati se non esistono su Spotify)
+const MIX_KEEP = 20;      // brani tenuti nel mix
+
+let cfg = Object.assign({ clientId:'', provider:'groq', apiKey:'', model:'', baseUrl:'', novelty:35, autoContinue:true }, store.get('dj.cfg', {}));
+let tok = store.get('dj.tok', null);
+let st  = Object.assign({ recent:[], history:[], fb:[] }, store.get('dj.state', {}));
+let mix = store.get('dj.mix', null);
+let profile = null;
+let now = null;            // ultimo stato di riproduzione letto da Spotify
+let last = null;           // per riconoscere i cambi brano
+let busy = false, ticking = false, skipStreak = 0;
+const saveCfg = () => store.set('dj.cfg', cfg);
+const saveSt  = () => store.set('dj.state', st);
+const saveMix = () => store.set('dj.mix', mix);
+
+/* ============ autenticazione Spotify (PKCE, senza server) ============ */
+const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const rand = n => { const a = new Uint8Array(n); crypto.getRandomValues(a); const cs = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~'; return Array.from(a, x => cs[x % cs.length]).join(''); };
+
+async function login(){
+  if(!cfg.clientId){ openSettings(); return; }
+  const verifier = rand(64);
+  const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const nonce = rand(12).replace(/[^A-Za-z0-9]/g, 'x');
+  store.set('dj.pkce', { verifier, nonce });
+  // Il verifier viaggia anche dentro "state": su iPhone la finestra di login a volte non condivide
+  // lo storage con l'app installata, così lo scambio del codice funziona comunque (uso personale).
+  const p = new URLSearchParams({ client_id: cfg.clientId, response_type:'code', redirect_uri: REDIRECT, scope: SCOPES,
+    code_challenge_method:'S256', code_challenge: challenge, state: nonce + '.' + verifier });
+  location.href = 'https://accounts.spotify.com/authorize?' + p.toString();
+}
+
+async function tokenReq(params){
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method:'POST', headers:{ 'Content-Type':'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: cfg.clientId, ...params })
+  });
+  const j = await r.json().catch(() => ({}));
+  if(!r.ok) throw new Error(j.error_description || j.error || ('Spotify ' + r.status));
+  tok = { access: j.access_token, refresh: j.refresh_token || (tok && tok.refresh), exp: Date.now() + (j.expires_in - 60) * 1000 };
+  store.set('dj.tok', tok);
+}
+async function refresh(){
+  if(!tok || !tok.refresh){ throw Object.assign(new Error('Collega di nuovo Spotify'), { status:401, code:'NOAUTH' }); }
+  try{ await tokenReq({ grant_type:'refresh_token', refresh_token: tok.refresh }); }
+  catch(e){ tok = null; store.del('dj.tok'); render(); throw Object.assign(new Error('Sessione Spotify scaduta: ricollega l’account'), { status:401, code:'NOAUTH' }); }
+}
+async function handleCallback(){
+  const p = new URLSearchParams(location.search);
+  if(!p.has('code') && !p.has('error')) return;
+  const code = p.get('code'), err = p.get('error'), state = p.get('state') || '';
+  history.replaceState({}, '', REDIRECT);
+  if(err){ toast('Accesso annullato su Spotify'); return; }
+  const saved = store.get('dj.pkce', null);
+  const verifier = (saved && saved.verifier) || state.slice(state.indexOf('.') + 1);
+  try{
+    await tokenReq({ grant_type:'authorization_code', code, redirect_uri: REDIRECT, code_verifier: verifier });
+    store.del('dj.pkce');
+    toast('Spotify collegato');
+  }catch(e){ toast('Collegamento non riuscito: ' + e.message); }
+}
+
+/* ============ chiamate alle API Spotify ============ */
+async function sp(method, path, body, query, tries = 0){
+  if(!tok) throw Object.assign(new Error('Spotify non collegato'), { status:401, code:'NOAUTH' });
+  if(Date.now() > tok.exp) await refresh();
+  const url = new URL('https://api.spotify.com/v1' + path);
+  if(query) for(const [k, v] of Object.entries(query)) if(v != null) url.searchParams.set(k, v);
+  const r = await fetch(url, { method, headers: Object.assign({ Authorization: 'Bearer ' + tok.access }, body ? { 'Content-Type':'application/json' } : {}), body: body ? JSON.stringify(body) : undefined });
+  if(r.status === 204) return null;
+  if(r.status === 401 && tries < 1){ await refresh(); return sp(method, path, body, query, tries + 1); }
+  if(r.status === 429 && tries < 3){ const w = Math.min(+r.headers.get('Retry-After') || 2, 15); await sleep(w * 1000 + 200); return sp(method, path, body, query, tries + 1); }
+  const text = await r.text(); let j = null; try{ j = text ? JSON.parse(text) : null; }catch{}
+  if(!r.ok){ const e = new Error((j && j.error && j.error.message) || ('Spotify ' + r.status)); e.status = r.status; e.reason = j && j.error && j.error.reason; throw e; }
+  return j;
+}
+
+/* ============ profilo dei gusti ============ */
+function hydrate(p){ p.ka = new Set(p.knownArtists); p.kt = new Set(p.knownTracks); return p; }
+async function buildProfile(force){
+  const c = store.get('dj.profile', null);
+  if(!force && c && Date.now() - c.ts < 6 * 3600e3) return hydrate(c);
+  const q = (p, o) => sp('GET', p, null, o).catch(() => null);
+  const [aS, aM, aL, tS, tM, tL, rec, sav] = await Promise.all([
+    q('/me/top/artists', { time_range:'short_term', limit:50 }), q('/me/top/artists', { time_range:'medium_term', limit:50 }), q('/me/top/artists', { time_range:'long_term', limit:50 }),
+    q('/me/top/tracks',  { time_range:'short_term', limit:50 }), q('/me/top/tracks',  { time_range:'medium_term', limit:50 }), q('/me/top/tracks',  { time_range:'long_term', limit:50 }),
+    q('/me/player/recently-played', { limit:50 }), q('/me/tracks', { limit:50 })
+  ]);
+  const items = x => (x && x.items) || [];
+  if(![aS, aM, aL, tS, tM, tL, rec, sav].some(x => items(x).length)) throw new Error('Non riesco a leggere i tuoi ascolti da Spotify');
+  const uniq = a => [...new Set(a)];
+  const names = x => items(x).map(a => a.name);
+  const fmt = t => t.artists[0].name + ' - ' + cleanTitle(t.name);
+  const gc = {};
+  [[aS, 1.5], [aM, 1], [aL, 1]].forEach(([x, w]) => items(x).forEach(a => (a.genres || []).forEach(g => gc[g] = (gc[g] || 0) + w)));
+  const allT = [...items(tL), ...items(tM), ...items(tS)].filter(t => t && t.artists && t.artists.length);
+  const recT = items(rec).map(i => i.track).filter(t => t && t.artists && t.artists.length);
+  const savT = items(sav).map(i => i.track).filter(t => t && t.artists && t.artists.length);
+  const ac = {};
+  allT.forEach(t => { const k = (t.album && t.album.name || '?') + ' (' + t.artists[0].name + ')'; ac[k] = (ac[k] || 0) + 1; });
+  const ka = new Set(), kt = new Set();
+  [...allT, ...recT, ...savT].forEach(t => { t.artists.forEach(a => ka.add(norm(a.name))); kt.add(tkey(t.artists[0].name, t.name)); });
+  [aS, aM, aL].forEach(x => items(x).forEach(a => ka.add(norm(a.name))));
+  const p = { ts: Date.now(),
+    genres: Object.entries(gc).sort((a, b) => b[1] - a[1]).slice(0, 14).map(e => e[0]),
+    artistsAll: uniq([...names(aL), ...names(aM)]).slice(0, 45),
+    artistsNow: names(aS).slice(0, 25),
+    albums: Object.entries(ac).sort((a, b) => b[1] - a[1]).slice(0, 12).map(e => e[0]),
+    tracks: uniq(allT.map(fmt)).slice(0, 40),
+    recent: uniq(recT.map(fmt)).slice(0, 20),
+    knownArtists: [...ka], knownTracks: [...kt] };
+  store.set('dj.profile', p);
+  return hydrate(p);
+}
+
+/* ============ il cervello: l’IA sceglie i brani ============ */
+const SYSTEM = [
+  'You are a charismatic radio DJ with encyclopedic music knowledge, curating a live set for one single listener.',
+  'Hard rules:',
+  '- Only suggest real songs that exist on Spotify, with the exact original artist name and the exact title. If you are not sure a track exists, pick another one.',
+  '- Prefer original studio versions (no live, karaoke, remix or cover unless that is the whole point).',
+  '- Output ONLY one JSON object, no markdown, no commentary.',
+  '- Write "set_title", "intro" and "note" in Italian.'
+].join('\n');
+
+function buildPrompt(reason, hint, extraAvoid){
+  const p = profile, t = Date.now();
+  const fb = st.fb.filter(f => t - f.ts < 6 * 3600e3);
+  const skips = fb.filter(f => f.s === 'skip').slice(-10).map(f => f.artist + ' - ' + f.title + ' [' + f.kind + ']');
+  const fulls = fb.filter(f => f.s === 'full').slice(-8).map(f => f.artist + ' - ' + f.title);
+  const prev = st.history.slice(-5).map(h => h.vibe).filter(Boolean);
+  const avoid = st.recent.slice(-70).map(r => r.n).concat(extraAvoid || []);
+  const disc = Math.round(MIX_SIZE * cfg.novelty / 100);
+  const known = Math.round((MIX_SIZE - disc) * 0.55);
+  const fam = MIX_SIZE - disc - known;
+  const why = {
+    first: 'This is the first set of the session.',
+    again: 'The listener asked for a fresh set. Take a clearly different direction from the previous sets.',
+    skips: 'The listener skipped several tracks in a row, so the current direction is wrong. Change genre, era or energy decisively.',
+    continue: 'The previous set just ended. Keep the flow going with a natural evolution of the mood.'
+  }[reason] || '';
+  const d = new Date();
+  const when = d.toLocaleDateString('it-IT', { weekday:'long' }) + ' ' + d.toLocaleTimeString('it-IT', { hour:'2-digit', minute:'2-digit' });
+  return [
+    'LISTENER TASTE',
+    'Top genres: ' + p.genres.join(', '),
+    'Long-time favourite artists: ' + p.artistsAll.join(', '),
+    'Artists on repeat lately: ' + p.artistsNow.join(', '),
+    'Favourite albums: ' + p.albums.join('; '),
+    'Tracks they love: ' + p.tracks.join('; '),
+    'Played recently: ' + p.recent.join('; '),
+    '',
+    'SESSION',
+    'Local time: ' + when,
+    why,
+    hint ? 'Listener request (follow it): ' + hint : '',
+    prev.length ? 'Styles of the previous sets (do not repeat them): ' + prev.join(' | ') : '',
+    skips.length ? 'Skipped within seconds (move away from this): ' + skips.join('; ') : '',
+    fulls.length ? 'Listened to fully (they liked these): ' + fulls.join('; ') : '',
+    'AVOID (already played): ' + avoid.join('; '),
+    '',
+    'TASK',
+    'Build a set of ' + MIX_SIZE + ' tracks with ONE coherent thread (mood, groove or story) and a small arc, like a real DJ: smooth transitions, one or two surprises.',
+    'Mix:',
+    '- ' + known + ' tracks "known": songs from the listener\'s own favourites listed above (exact artist and title).',
+    '- ' + fam + ' tracks "familiar_artist": a song they have probably NOT heard yet, by an artist from their favourites (deep cut, album track, other era or a recent release).',
+    '- ' + disc + ' tracks "discovery": artists that do NOT appear anywhere above. They should sit next to the listener\'s taste but feel fresh. Include 2 wildcards: unusual, surprising or from another country or era, still plausible for this person.',
+    'Open with a "known" track that hooks them. Max 2 tracks per artist. Never use anything from the AVOID list.',
+    '',
+    'Return exactly this JSON shape:',
+    '{"set_title":"max 6 words, evocative","intro":"1-2 sentences in Italian, DJ voice, max 35 words, address the listener as tu","vibe":"style of this set in English, 6-12 words","tracks":[{"artist":"...","title":"...","kind":"known|familiar_artist|discovery","note":"max 8 words, Italian"}]}'
+  ].filter(x => x !== '').join('\n');
+}
+
+function parseJSON(t){
+  t = String(t || '').replace(/```json|```/g, '').trim();
+  const a = t.indexOf('{'), b = t.lastIndexOf('}');
+  if(a < 0 || b <= a) throw new Error('Risposta IA non valida');
+  return JSON.parse(t.slice(a, b + 1));
+}
+
+async function callLLM(system, user){
+  if(!cfg.apiKey) throw new Error('Manca la chiave IA: aprila dalle impostazioni');
+  if(cfg.provider === 'gemini'){
+    const model = cfg.model || 'gemini-2.5-flash';
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+      method:'POST', headers:{ 'Content-Type':'application/json', 'x-goog-api-key': cfg.apiKey },
+      body: JSON.stringify({ systemInstruction:{ parts:[{ text: system }] }, contents:[{ role:'user', parts:[{ text: user }] }],
+        generationConfig:{ temperature:1, responseMimeType:'application/json' } })
+    });
+    const j = await r.json().catch(() => ({}));
+    if(!r.ok) throw new Error('Gemini: ' + ((j.error && j.error.message) || r.status));
+    return ((((j.candidates || [])[0] || {}).content || {}).parts || []).map(p => p.text || '').join('');
+  }
+  const base = cfg.provider === 'groq' ? 'https://api.groq.com/openai/v1' : (cfg.baseUrl || '').replace(/\/+$/, '');
+  if(!base) throw new Error('Manca l’indirizzo base dell’API IA');
+  const model = cfg.model || (cfg.provider === 'groq' ? 'llama-3.3-70b-versatile' : '');
+  if(!model) throw new Error('Scrivi il nome del modello nelle impostazioni');
+  const body = { model, temperature: 1, max_tokens: 3000, messages:[{ role:'system', content: system }, { role:'user', content: user }] };
+  if(cfg.provider === 'groq') body.response_format = { type:'json_object' };
+  const r = await fetch(base + '/chat/completions', { method:'POST', headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + cfg.apiKey }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  if(!r.ok){
+    const m = (j.error && (j.error.message || j.error)) || r.status;
+    throw new Error(r.status === 429 ? 'Limite gratuito dell’IA raggiunto: riprova tra un minuto' : 'IA: ' + m);
+  }
+  return (((j.choices || [])[0] || {}).message || {}).content || '';
+}
+
+async function askDJ(reason, hint, extraAvoid){
+  const prompt = buildPrompt(reason, hint, extraAvoid);
+  for(let i = 0; i < 2; i++){
+    try{
+      const d = parseJSON(await callLLM(SYSTEM, prompt));
+      if(Array.isArray(d.tracks) && d.tracks.length) return d;
+    }catch(e){ if(i === 1 || /Limite|chiave|Manca|Scrivi/.test(e.message)) throw e; }
+  }
+  throw new Error('Il DJ non ha risposto bene. Riprova.');
+}
+
+/* ============ da titolo a brano Spotify ============ */
+const resCache = store.get('dj.res', {});
+function scoreCand(c, artist, title){
+  const aa = norm(artist), ta = norm(cleanTitle(title)), tc = norm(cleanTitle(c.name));
+  if(!aa || !ta) return -1;
+  const ok = c.artists.some(a => { const n = norm(a.name); return n === aa || (n.length > 3 && aa.includes(n)) || (aa.length > 3 && n.includes(aa)); });
+  if(!ok) return -1;
+  let s;
+  if(tc === ta) s = 10; else if(tc.startsWith(ta) || ta.startsWith(tc)) s = 6; else if(tc.includes(ta) || ta.includes(tc)) s = 3; else return -1;
+  const bad = /\b(live|karaoke|instrumental|remix|cover|tribute|demo|acoustic)\b/;
+  if(bad.test(norm(c.name)) && !bad.test(norm(title))) s -= 5;
+  if(c.album && c.album.album_type === 'compilation') s -= 1;
+  return s;
+}
+function toTrack(c){
+  const imgs = (c.album && c.album.images) || [];
+  return { uri: c.uri, id: c.id, name: c.name, artists: c.artists.map(a => a.name), art: (imgs[1] || imgs[0] || {}).url || '' };
+}
+async function resolveTrack(artist, title){
+  const key = tkey(artist, title);
+  if(resCache[key]) return resCache[key];
+  const clean = s => String(s).replace(/["']/g, ' ').trim();
+  const tries = ['track:"' + clean(cleanTitle(title)) + '" artist:"' + clean(artist) + '"', clean(cleanTitle(title)) + ' ' + clean(artist)];
+  for(const q of tries){
+    const r = await sp('GET', '/search', null, { q, type:'track', limit:5, market:'IT' });
+    const list = (r && r.tracks && r.tracks.items || []).filter(Boolean);
+    let best = null, bs = 0;
+    for(const c of list){ const s = scoreCand(c, artist, title); if(s > bs){ bs = s; best = c; } }
+    if(best){
+      const t = toTrack(best);
+      if(Object.keys(resCache).length > 900) for(const k of Object.keys(resCache).slice(0, 300)) delete resCache[k];
+      resCache[key] = t; store.set('dj.res', resCache);
+      return t;
+    }
+  }
+  return null;
+}
+async function resolveAll(list, taken){
+  const out = []; let i = 0;
+  async function worker(){
+    while(i < list.length){
+      const idx = i++, it = list[idx];
+      if(!it || !it.artist || !it.title) continue;
+      let r = null;
+      try{ r = await resolveTrack(String(it.artist), String(it.title)); }
+      catch(e){ if(e.status === 401 || e.status === 403) throw e; }
+      if(r) out.push(Object.assign({}, r, { _i: idx, why: it.note || '' }));
+    }
+  }
+  await Promise.all(Array.from({ length: 4 }, worker));
+  out.sort((a, b) => a._i - b._i);
+  const seen = new Set(taken.map(t => t.k)), per = {};
+  taken.forEach(t => { const a = norm(t.artists[0]); per[a] = (per[a] || 0) + 1; });
+  return out.filter(t => {
+    t.k = tkey(t.artists[0], t.name);
+    const a = norm(t.artists[0]);
+    if(seen.has(t.k) || (per[a] || 0) >= 2) return false;
+    seen.add(t.k); per[a] = (per[a] || 0) + 1; return true;
+  });
+}
+function classify(t){
+  if(profile.kt.has(t.k)) return 'known';
+  return t.artists.some(a => profile.ka.has(norm(a))) ? 'familiar' : 'discovery';
+}
+
+/* ============ riproduzione ============ */
+async function pickDevice(){
+  const r = await sp('GET', '/me/player/devices');
+  const d = ((r && r.devices) || []).filter(x => !x.is_restricted);
+  const dev = d.find(x => x.is_active) || d.find(x => x.type === 'Smartphone') || d[0];
+  if(!dev) throw Object.assign(new Error('Nessun dispositivo Spotify'), { code:'NO_DEVICE' });
+  return dev;
+}
+async function startPlayback(uris){
+  const dev = await pickDevice();
+  const q = { device_id: dev.id };
+  await sp('PUT', '/me/player/shuffle', null, Object.assign({ state:'false' }, q)).catch(() => {});
+  try{ await sp('PUT', '/me/player/play', { uris }, q); }
+  catch(e){
+    if(e.status !== 404) throw e;
+    await sp('PUT', '/me/player', { device_ids:[dev.id], play:false });
+    await sleep(700);
+    await sp('PUT', '/me/player/play', { uris }, q);
+  }
+  sp('PUT', '/me/player/shuffle', null, Object.assign({ state:'false' }, q)).catch(() => {});
+  sp('PUT', '/me/player/repeat', null, Object.assign({ state:'off' }, q)).catch(() => {});
+}
+
+/* ============ creazione del mix ============ */
+async function makeMix(reason, opts){
+  const append = !!(opts && opts.append);
+  if(busy) return; busy = true; setBusy(true); banner('');
+  try{
+    status('Ascolto i tuoi gusti…');
+    profile = await buildProfile(false);
+    const hint = $('#hint').value.trim();
+    const taken = [];
+    let meta = null;
+    const used = new Set(st.recent.map(r => r.k));
+    for(let attempt = 0; attempt < 2 && taken.length < 16; attempt++){
+      status(attempt ? 'Ancora un giro tra gli scaffali…' : 'Il DJ sceglie i dischi…');
+      const d = await askDJ(reason, hint, taken.map(t => t.artists[0] + ' - ' + cleanTitle(t.name)));
+      meta = meta || d;
+      status('Cerco i brani su Spotify…');
+      const got = await resolveAll(d.tracks, [...taken, ...[...used].map(k => ({ k, artists:['?'] }))]);
+      taken.push(...got);
+    }
+    if(taken.length < 6) throw new Error('Il DJ ha sbagliato troppi titoli. Riprova.');
+    let tracks = taken.slice(0, MIX_KEEP).map(t => Object.assign(t, { kind: classify(t) }));
+    const fk = tracks.findIndex(t => t.kind === 'known');
+    if(fk > 0) tracks.unshift(tracks.splice(fk, 1)[0]);
+    const title = String(meta.set_title || 'Il tuo mix').slice(0, 60);
+    st.history.push({ title, vibe: String(meta.vibe || '').slice(0, 120), ts: Date.now() });
+    st.history = st.history.slice(-12);
+    tracks.forEach(t => st.recent.push({ k: t.k, n: t.artists[0] + ' - ' + cleanTitle(t.name) }));
+    st.recent = st.recent.slice(-300); saveSt();
+
+    if(append && mix){
+      status('Preparo il prossimo set…');
+      tracks.forEach(t => t.section = title);
+      for(const t of tracks){ await sp('POST', '/me/player/queue', null, { uri: t.uri }); await sleep(120); }
+      mix.tracks.push(...tracks); mix.continued = false; saveMix();
+      toast('In coda: ' + title);
+    }else{
+      status('Parte il set…');
+      await startPlayback(tracks.map(t => t.uri));
+      mix = { id: Date.now(), title, intro: String(meta.intro || ''), vibe: String(meta.vibe || ''), startedAt: Date.now(), tracks, skipped:[], full:[], continued:false };
+      saveMix(); last = null; skipStreak = 0; now = null;
+      setTimeout(tick, 1500);
+    }
+    status('');
+  }catch(e){ handleError(e); }
+  finally{ busy = false; setBusy(false); render(); }
+}
+
+/* ============ polling, salti, riconciliazione ============ */
+function findMixTrack(item){
+  if(!mix || !item) return null;
+  const k = tkey(item.artists[0], item.name);
+  return mix.tracks.find(t => t.id === item.id || t.id === item.linkedId) || mix.tracks.find(t => t.k === k) || null;
+}
+function curIndex(){ if(!now) return -1; const t = findMixTrack(now.item); return t ? mix.tracks.indexOf(t) : -1; }
+
+async function tick(){
+  if(ticking || document.hidden || !tok) return;
+  ticking = true;
+  try{
+    const s = await sp('GET', '/me/player', null, { additional_types:'track' });
+    if(!s || !s.item){ now = null; last = null; renderNow(); renderConn(); return; }
+    const it = s.item, imgs = (it.album && it.album.images) || [];
+    const item = { id: it.id, linkedId: it.linked_from && it.linked_from.id, name: it.name, artists: (it.artists || []).map(a => a.name), art: (imgs[1] || imgs[0] || {}).url || '' };
+    const prevId = now && now.item.id;
+    now = { item, progress: s.progress_ms || 0, duration: it.duration_ms || 0, playing: !!s.is_playing, t: Date.now(), device: s.device && s.device.name };
+    if(last && last.id !== item.id && !busy) onTrackChange(last);
+    last = { id: item.id, item: { id: item.id, name: item.name, artists: item.artists, linkedId: item.linkedId }, progress: now.progress, duration: now.duration };
+    if(prevId !== item.id) renderQueue();
+    renderNow(); renderConn(); renderPlatter();
+    maybeContinue();
+  }catch(e){ if(e.code === 'NOAUTH') render(); }
+  finally{ ticking = false; }
+}
+function onTrackChange(prev){
+  const tr = findMixTrack(prev.item); if(!tr) return;
+  if(prev.duration - prev.progress < 9000) markFull(tr);
+  else if(prev.progress < Math.min(30000, prev.duration * 0.35)) markSkip(tr);
+  else if(prev.progress > prev.duration * 0.6) markFull(tr);
+  else skipStreak = 0;
+}
+function markSkip(tr, o){
+  if(!mix || mix.skipped.includes(tr.id)) return;
+  mix.skipped.push(tr.id); saveMix();
+  st.fb.push({ s:'skip', artist: tr.artists[0], title: cleanTitle(tr.name), kind: tr.kind, ts: Date.now() }); st.fb = st.fb.slice(-60); saveSt();
+  skipStreak++; renderQueue();
+  if(skipStreak >= 2 && !(o && o.quiet) && !busy){ toast('Due salti di fila: cambio stile'); skipStreak = 0; makeMix('skips'); }
+}
+function markFull(tr){
+  if(!mix || mix.full.includes(tr.id)) return;
+  mix.full.push(tr.id); saveMix(); skipStreak = 0;
+  st.fb.push({ s:'full', artist: tr.artists[0], title: cleanTitle(tr.name), kind: tr.kind, ts: Date.now() }); st.fb = st.fb.slice(-60); saveSt();
+}
+function maybeContinue(){
+  if(!cfg.autoContinue || !mix || busy || mix.continued || document.hidden) return;
+  if(curIndex() === mix.tracks.length - 1){ mix.continued = true; makeMix('continue', { append:true }); }
+}
+// I brani saltati nei primi 30 secondi non compaiono nella cronologia di Spotify: lo usiamo per accorgerci dei salti fatti mentre l’app era in background.
+async function reconcile(){
+  if(!mix || !tok || busy) return;
+  let played;
+  try{
+    const rp = await sp('GET', '/me/player/recently-played', null, { limit:50, after: mix.startedAt - 5000 });
+    played = new Set(((rp && rp.items) || []).map(i => i.track && i.track.id).filter(Boolean));
+  }catch{ return; }
+  const idxs = mix.tracks.map((t, i) => played.has(t.id) ? i : -1).filter(i => i >= 0);
+  if(!idxs.length) return;
+  const front = Math.max(curIndex(), ...idxs);
+  mix.tracks.forEach((t, i) => { if(i < front - 1 && !played.has(t.id) && !mix.skipped.includes(t.id)) markSkip(t, { quiet:true }); });
+  let streak = 0;
+  for(let i = front - 2; i >= 0 && mix.skipped.includes(mix.tracks[i].id); i--) streak++;
+  skipStreak = streak;
+  if(streak >= 2) bannerSkips();
+}
+
+/* ============ comandi ============ */
+async function togglePlay(){
+  try{
+    if(now && now.playing) await sp('PUT', '/me/player/pause'); else await sp('PUT', '/me/player/play');
+    setTimeout(tick, 500);
+  }catch(e){ handleError(e); }
+}
+async function skipNext(){
+  try{
+    if(now){ const tr = findMixTrack(now.item); const p = now.progress + (now.playing ? Date.now() - now.t : 0); if(tr && p < 30000) { last = null; markSkip(tr); } }
+    if(busy) return;
+    await sp('POST', '/me/player/next');
+    setTimeout(tick, 700);
+  }catch(e){ handleError(e); }
+}
+async function playFrom(i){
+  if(!mix || busy) return;
+  try{ last = null; await startPlayback(mix.tracks.slice(i).map(t => t.uri)); setTimeout(tick, 1200); }
+  catch(e){ handleError(e); }
+}
+
+/* ============ interfaccia ============ */
+let toastT;
+function toast(m){ const t = $('#toast'); t.textContent = m; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 3200); }
+function status(m){ $('#status').textContent = m || ''; }
+function setBusy(b){ const p = $('#platter'); p.classList.toggle('load', b); p.disabled = b; renderPlatter(); }
+function banner(html){ $('#banner').innerHTML = html || ''; }
+function bannerSkips(){
+  banner('<p>Hai saltato qualche brano mentre eri su Spotify. Cambio stile?</p><div class="row"><button class="btn small" id="bSkipGo">Cambia stile</button><button class="btn ghost small" id="bSkipNo">Lascia stare</button></div>');
+  $('#bSkipGo').onclick = () => { skipStreak = 0; makeMix('skips'); };
+  $('#bSkipNo').onclick = () => banner('');
+}
+function handleError(e){
+  console.error(e);
+  status('');
+  if(e.code === 'NO_DEVICE' || (e.status === 404 && /device/i.test(e.message))){
+    banner('<p>Non vedo il tuo iPhone su Spotify. Apri l’app Spotify, fai partire un brano per un secondo, poi torna qui.</p><div class="row"><a class="btn small" href="spotify://">Apri Spotify</a><button class="btn ghost small" id="bRetry">Riprova</button></div>');
+    $('#bRetry').onclick = () => makeMix(mix ? 'again' : 'first');
+  }else if(e.status === 403){
+    banner('<p>Spotify ha rifiutato la richiesta. Controlla che l’app sia in modalità Personal, che il suo proprietario abbia Premium e che il Redirect URI sia identico.</p>');
+  }else if(e.code === 'NOAUTH'){
+    banner('<p>' + esc(e.message) + '</p>');
+  }else{
+    banner('<p>' + esc(e.message || 'Qualcosa è andato storto') + '</p><div class="row"><button class="btn small" id="bRetry">Riprova</button></div>');
+    $('#bRetry').onclick = () => makeMix(mix ? 'again' : 'first');
+  }
+}
+const KIND = { known:'tuo', familiar:'artista tuo', discovery:'scoperta' };
+
+function renderConn(){
+  const on = !!tok;
+  $('#dot').classList.toggle('on', on);
+  $('#conn').textContent = !on ? 'Spotify non collegato' : (now && now.device ? 'Su ' + now.device : 'Spotify collegato');
+}
+function renderSetup(){
+  const el = $('#setup');
+  const steps = [
+    { ok: !!cfg.clientId, t:'Client ID di Spotify', d:'Crea la tua app gratuita su developer.spotify.com e incolla qui il Client ID.' },
+    { ok: !!tok, t:'Collega il tuo account', d:'Serve per leggere i tuoi gusti e comandare la riproduzione.' },
+    { ok: !!cfg.apiKey, t:'Chiave IA gratuita', d:'Groq o Google Gemini: si crea in un minuto, senza carta.' }
+  ];
+  if(steps.every(s => s.ok)){ el.hidden = true; return; }
+  el.hidden = false;
+  el.innerHTML = '<h2>Prima di partire</h2><ol>' + steps.map(s => '<li class="' + (s.ok ? 'ok' : '') + '"><b>' + s.t + '</b><span>' + (s.ok ? 'Fatto' : s.d) + '</span></li>').join('') + '</ol>' +
+    '<div class="row"><button class="btn small" id="sOpen">Apri impostazioni</button>' + (cfg.clientId && !tok ? '<button class="btn ghost small" id="sLogin">Collega Spotify</button>' : '') + '</div>';
+  $('#sOpen').onclick = openSettings;
+  const l = $('#sLogin'); if(l) l.onclick = login;
+}
+function ready(){ return cfg.clientId && tok && cfg.apiKey; }
+function renderPlatter(){
+  const p = $('#platter'), txt = $('#platterText');
+  p.classList.toggle('spin', !!(now && now.playing) && !busy);
+  txt.textContent = busy ? 'Un attimo…' : !ready() ? 'Configura il DJ' : (mix ? 'Cambia mix' : 'Fai partire il DJ');
+  p.setAttribute('aria-label', txt.textContent);
+  $('#setTitle').textContent = mix ? mix.title : '';
+  $('#intro').textContent = mix ? mix.intro : (ready() ? 'Un tocco e parte un set pensato sui tuoi ascolti, con qualche scoperta in mezzo.' : '');
+}
+function renderNow(){
+  const el = $('#now');
+  if(!mix && !now){ el.hidden = true; return; }
+  const inMix = now ? findMixTrack(now.item) : mix.tracks[0];
+  const it = now ? now.item : mix.tracks[0];
+  el.hidden = false;
+  const key = (it.id) + (now && now.playing ? 'p' : 's');
+  if(el.dataset.key !== key){
+    el.dataset.key = key;
+    el.innerHTML = '<div class="np">' + (it.art ? '<img alt="" src="' + esc(it.art) + '">' : '<div class="ph"></div>') +
+      '<div><b>' + esc(it.name) + '</b><span class="ar">' + esc(it.artists.join(', ')) + '</span>' +
+      (inMix ? '<div><span class="tag k-' + inMix.kind + '">' + KIND[inMix.kind] + '</span></div>' + (inMix.why && inMix.kind !== 'known' ? '<div class="why">' + esc(inMix.why) + '</div>' : '') : '') + '</div></div>' +
+      '<div class="bar"><i id="barI"></i></div><div class="tm"><span id="tmA">0:00</span><span id="tmB">0:00</span></div>' +
+      '<div class="ctrl"><button class="btn ghost" id="cPlay">' + (now && now.playing ? 'Pausa' : 'Riprendi') + '</button><button class="btn" id="cNext">Salta</button></div>';
+    $('#cPlay').onclick = togglePlay; $('#cNext').onclick = skipNext;
+  }
+  tickBar();
+}
+function tickBar(){
+  if(!now || !$('#barI')) return;
+  const p = Math.min(now.duration, now.progress + (now.playing ? Date.now() - now.t : 0));
+  $('#barI').style.width = (now.duration ? p / now.duration * 100 : 0) + '%';
+  $('#tmA').textContent = fmtT(p); $('#tmB').textContent = fmtT(now.duration);
+}
+function renderQueue(){
+  const el = $('#queue');
+  if(!mix){ el.hidden = true; return; }
+  el.hidden = false;
+  const idx = curIndex(), c = { known:0, familiar:0, discovery:0 };
+  mix.tracks.forEach(t => c[t.kind]++);
+  let h = '<div class="mixhead"><h3>' + esc(mix.title) + '</h3><p>' + c.known + ' tuoi, ' + c.familiar + ' di artisti tuoi, ' + c.discovery + ' scoperte</p></div><ul class="tracks">';
+  mix.tracks.forEach((t, i) => {
+    const prev = mix.tracks[i - 1];
+    if(t.section && (!prev || prev.section !== t.section)) h += '<li class="sec">' + esc(t.section) + '</li>';
+    const cls = ['t', i === idx ? 'cur' : '', idx >= 0 && i < idx ? 'past' : '', mix.skipped.includes(t.id) ? 'skipped' : ''].join(' ');
+    h += '<li class="' + cls + '" data-i="' + i + '">' + (t.art ? '<img alt="" loading="lazy" src="' + esc(t.art) + '">' : '<span></span>') +
+      '<div class="m"><b>' + esc(t.name) + '</b><span class="a">' + esc(t.artists.join(', ')) + '</span></div><span class="tag k-' + t.kind + '">' + KIND[t.kind] + '</span></li>';
+  });
+  el.innerHTML = h + '</ul>';
+}
+function render(){ renderConn(); renderSetup(); renderPlatter(); renderNow(); renderQueue(); }
+
+/* ============ impostazioni ============ */
+const PROV = {
+  groq:   { help:'Chiave gratuita su console.groq.com/keys (senza carta). Modello consigliato: llama-3.3-70b-versatile.', model:'llama-3.3-70b-versatile' },
+  gemini: { help:'Chiave gratuita su aistudio.google.com/apikey. Modello consigliato: gemini-2.5-flash. Il piano gratuito ha limiti giornalieri.', model:'gemini-2.5-flash' },
+  custom: { help:'Qualsiasi servizio con API compatibile OpenAI (OpenRouter, Mistral, Cerebras…): serve indirizzo base, chiave e modello.', model:'nome del modello' }
+};
+function syncProv(){
+  const p = $('#fProv').value; $('#provHelp').textContent = PROV[p].help; $('#fModel').placeholder = PROV[p].model; $('#baseRow').hidden = p !== 'custom';
+}
+function openSettings(){
+  if($('#settings').open) return;
+  $('#fRedirect').value = REDIRECT; $('#fClient').value = cfg.clientId; $('#fProv').value = cfg.provider; $('#fKey').value = cfg.apiKey;
+  $('#fModel').value = cfg.model; $('#fBase').value = cfg.baseUrl; $('#fNov').value = cfg.novelty; $('#novOut').textContent = cfg.novelty + '%'; $('#fAuto').checked = cfg.autoContinue;
+  syncProv(); $('#settings').showModal();
+}
+function readSettings(){
+  cfg.clientId = $('#fClient').value.trim(); cfg.provider = $('#fProv').value; cfg.apiKey = $('#fKey').value.trim();
+  cfg.model = $('#fModel').value.trim(); cfg.baseUrl = $('#fBase').value.trim(); cfg.novelty = +$('#fNov').value; cfg.autoContinue = $('#fAuto').checked;
+  $('#novOut').textContent = cfg.novelty + '%'; saveCfg(); renderSetup(); renderPlatter();
+}
+function wire(){
+  $('#openSettings').onclick = openSettings;
+  $('#closeSettings').onclick = () => { readSettings(); $('#settings').close(); };
+  $('#settings').addEventListener('close', () => { readSettings(); });
+  ['fClient','fKey','fModel','fBase','fNov','fAuto'].forEach(id => $('#' + id).addEventListener('input', readSettings));
+  $('#fProv').addEventListener('change', () => { syncProv(); readSettings(); });
+  $('#copyRedirect').onclick = async () => { try{ await navigator.clipboard.writeText(REDIRECT); toast('Indirizzo copiato'); }catch{ $('#fRedirect').select(); toast('Selezionato: copialo a mano'); } };
+  $('#btnLogin').onclick = () => { readSettings(); login(); };
+  $('#btnLogout').onclick = () => { tok = null; store.del('dj.tok'); now = null; last = null; render(); toast('Spotify scollegato'); };
+  $('#btnProfile').onclick = async () => { try{ toast('Rileggo i tuoi gusti…'); profile = await buildProfile(true); toast('Gusti aggiornati'); }catch(e){ toast(e.message); } };
+  $('#btnReset').onclick = () => { st = { recent:[], history:[], fb:[] }; saveSt(); mix = null; store.del('dj.mix'); store.del('dj.res'); for(const k of Object.keys(resCache)) delete resCache[k]; render(); toast('Cronologia azzerata'); };
+  $('#platter').onclick = () => { if(!ready()){ openSettings(); return; } makeMix(mix ? 'again' : 'first'); };
+  $('#queue').addEventListener('click', e => { const li = e.target.closest('li.t'); if(li) playFrom(+li.dataset.i); });
+  document.addEventListener('visibilitychange', async () => { if(!document.hidden){ await tick(); await reconcile(); } });
+  setInterval(tick, 4000);
+  setInterval(tickBar, 500);
+}
+
+async function init(){
+  await handleCallback();
+  wire(); render();
+  if(tok){ tick(); buildProfile(false).then(p => profile = p).catch(() => {}); }
+}
+if(!globalThis.__TEST__) init();
+</script>
+</body>
+</html>
