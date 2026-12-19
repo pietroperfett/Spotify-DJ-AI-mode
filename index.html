@@ -921,7 +921,7 @@ async function pickDevice(force){
 async function startPlayback(uris, opts){
   opts = opts || {};
   const body = opts.contextUri
-    ? Object.assign({ context_uri: opts.contextUri }, opts.offset != null ? { offset: { position: opts.offset } } : {})
+    ? Object.assign({ context_uri: opts.contextUri }, opts.offset > 0 ? { offset: { position: opts.offset } } : {})
     : { uris };
   let dev = await pickDevice();
   const explicit = !!cfg.device;
@@ -947,95 +947,119 @@ async function startPlayback(uris, opts){
     if(e.status === 404) throw noDeviceErr();
     throw e;
   }
-  sp('PUT', '/me/player/shuffle', null, { state:'false', device_id: dev.id }).catch(() => {});
+  // Dopo il play aspetto un attimo prima di toccare lo shuffle: due comandi player ravvicinati
+  // possono interferire con l'avvio del contesto (Spotify non garantisce l'ordine).
+  await sleep(600);
+  try{ await sp('PUT', '/me/player/shuffle', null, { state:'false', device_id: dev.id }); }catch{}
 }
 
 /* ============ creazione del mix ============ */
+// Genera un singolo set (16 brani) e aggiorna cronologia/gusti. Non tocca la riproduzione.
+async function generateSet(reason, searchCap){
+  mixSearchLeft = Math.max(0, searchCap == null ? SEARCH_PER_MIX : searchCap);
+  log('mix: ' + reason + ' (ricerche max ' + mixSearchLeft + ', oggi ' + searchDay().n + '/' + SEARCH_PER_DAY + ')');
+  status('Ascolto i tuoi gusti…');
+  profile = await buildProfile(false); profStat(); warmSimilar();
+  const hint = $('#hint').value.trim();
+  const taken = [];
+  let meta = null;
+  const block = new Set([...st.recent.map(r => r.k), ...st.dislikes.map(d => d.k)]);
+  const dc = {}; st.dislikes.forEach(d => { dc[d.a] = (dc[d.a] || 0) + 1; });
+  const bad = new Set(Object.keys(dc).filter(a => dc[a] >= 2));
+  status('Cerco artisti da scoprire…');
+  const sim = await similarPool().catch(e => { if(e.code === 'QUOTA' && e.scope === 'general') throw e; return []; });
+  const canSearchNow = () => !quotaBlocked('search') && searchesLeftToday() > 0 && mixSearchLeft > 0;
+  for(let attempt = 0; attempt < 2 && taken.length < 11; attempt++){
+    const noDisc = !canSearchNow();
+    if(attempt > 0 && noDisc) break;          // senza ricerche basta una sola passata dell'IA
+    status(attempt ? 'Ancora un giro tra gli scaffali…' : 'Il DJ sceglie i dischi…');
+    let d = null;
+    try{ d = await askDJ(reason, hint, taken.map(t => t.artists[0] + ' - ' + cleanTitle(t.name)), noDisc ? [] : sim, noDisc); }
+    catch(e){
+      if(e.code === 'QUOTA' && e.scope === 'general') throw e;
+      log('IA: ' + (e && e.message));
+      break;
+    }
+    meta = meta || d;
+    status('Cerco i brani su Spotify…');
+    let got = [];
+    try{ got = await resolveAll(d.tracks, taken, block, bad, MIX_KEEP - taken.length + 2); }
+    catch(e){
+      if(e.code === 'QUOTA' && e.scope === 'search'){ log('ricerche Spotify finite: continuo con i tuoi brani'); break; }
+      throw e;
+    }
+    log('IA: ' + d.tracks.length + ' brani proposti, ' + got.length + ' trovati');
+    taken.push(...got);
+  }
+  // I brani del profilo (URI già noti) completano il mix senza consumare ricerche.
+  if(taken.length < MIX_KEEP) fillFromPool(taken, MIX_KEEP);
+  if(taken.length < 6) throw new Error('Non ho trovato abbastanza brani' + (lastResolveErr ? ' (' + lastResolveErr + ')' : '') + '. Riprova o rileggi i tuoi gusti nelle impostazioni.');
+  if(!meta) meta = { set_title:'Il tuo giro', intro:'Pesco dai tuoi ascolti, con qualche deviazione.', vibe:'from your library', tracks: [] };
+  let tracks = taken.slice(0, MIX_KEEP).map(t => Object.assign(t, { kind: classify(t) }));
+  const fk = tracks.findIndex(t => t.kind === 'known');
+  if(fk > 0) tracks.unshift(tracks.splice(fk, 1)[0]);
+  const title = String(meta.set_title || 'Il tuo mix').slice(0, 60);
+  st.history.push({ title, vibe: String(meta.vibe || '').slice(0, 120), ts: Date.now() });
+  st.history = st.history.slice(-12);
+  tracks.forEach(t => st.recent.push({ k: t.k, n: t.artists[0] + ' - ' + cleanTitle(t.name) }));
+  st.recent = st.recent.slice(-300); saveSt();
+  return { tracks, title, meta };
+}
 async function makeMix(reason, opts){
   const append = !!(opts && opts.append);
   if(append && Date.now() < nextContinueAt) return;
   if(busy) return; busy = true; setBusy(true); banner('');
-  let prefetch = false;
   try{
     if(quotaBlocked('general')) throw Object.assign(new Error(quotaMsg('general')), { status:429, code:'QUOTA', scope:'general' });
     await pickDevice();          // se non c'è un dispositivo Spotify attivo lo dico subito, senza sprecare IA e ricerche
     await ensurePlaylist();      // verifica subito il permesso playlist (altrimenti niente IA sprecata)
-    mixSearchLeft = SEARCH_PER_MIX;
-    log('mix: ' + reason + ' (ricerche max ' + mixSearchLeft + ', oggi ' + searchDay().n + '/' + SEARCH_PER_DAY + ')');
-    status('Ascolto i tuoi gusti…');
-    profile = await buildProfile(false); profStat(); warmSimilar();
-    const hint = $('#hint').value.trim();
-    const taken = [];
-    let meta = null;
-    const block = new Set([...st.recent.map(r => r.k), ...st.dislikes.map(d => d.k)]);
-    const dc = {}; st.dislikes.forEach(d => { dc[d.a] = (dc[d.a] || 0) + 1; });
-    const bad = new Set(Object.keys(dc).filter(a => dc[a] >= 2));
-    status('Cerco artisti da scoprire…');
-    const sim = await similarPool().catch(e => { if(e.code === 'QUOTA' && e.scope === 'general') throw e; return []; });
-    const canSearchNow = () => !quotaBlocked('search') && searchesLeftToday() > 0 && mixSearchLeft > 0;
-    for(let attempt = 0; attempt < 2 && taken.length < 11; attempt++){
-      const noDisc = !canSearchNow();
-      if(attempt > 0 && noDisc) break;          // senza ricerche basta una sola passata dell'IA
-      status(attempt ? 'Ancora un giro tra gli scaffali…' : 'Il DJ sceglie i dischi…');
-      let d = null;
-      try{ d = await askDJ(reason, hint, taken.map(t => t.artists[0] + ' - ' + cleanTitle(t.name)), noDisc ? [] : sim, noDisc); }
-      catch(e){
-        if(e.code === 'QUOTA' && e.scope === 'general') throw e;
-        log('IA: ' + (e && e.message));
-        break;
-      }
-      meta = meta || d;
-      status('Cerco i brani su Spotify…');
-      let got = [];
-      try{ got = await resolveAll(d.tracks, taken, block, bad, MIX_KEEP - taken.length + 2); }
-      catch(e){
-        if(e.code === 'QUOTA' && e.scope === 'search'){ log('ricerche Spotify finite: continuo con i tuoi brani'); break; }
-        throw e;
-      }
-      log('IA: ' + d.tracks.length + ' brani proposti, ' + got.length + ' trovati');
-      taken.push(...got);
-    }
-    // I brani del profilo (URI già noti) completano il mix senza consumare ricerche.
-    if(taken.length < MIX_KEEP) fillFromPool(taken, MIX_KEEP);
-    if(taken.length < 6) throw new Error('Non ho trovato abbastanza brani' + (lastResolveErr ? ' (' + lastResolveErr + ')' : '') + '. Riprova o rileggi i tuoi gusti nelle impostazioni.');
-    if(!meta) meta = { set_title:'Il tuo giro', intro:'Pesco dai tuoi ascolti, con qualche deviazione.', vibe:'from your library', tracks: [] };
-    let tracks = taken.slice(0, MIX_KEEP).map(t => Object.assign(t, { kind: classify(t) }));
-    const fk = tracks.findIndex(t => t.kind === 'known');
-    if(fk > 0) tracks.unshift(tracks.splice(fk, 1)[0]);
-    const title = String(meta.set_title || 'Il tuo mix').slice(0, 60);
-    st.history.push({ title, vibe: String(meta.vibe || '').slice(0, 120), ts: Date.now() });
-    st.history = st.history.slice(-12);
-    tracks.forEach(t => st.recent.push({ k: t.k, n: t.artists[0] + ' - ' + cleanTitle(t.name) }));
-    st.recent = st.recent.slice(-300); saveSt();
-
     if(append && mix){
-      // Aggiunge il prossimo set in fondo alla playlist, nell'ordine esatto della lista.
+      // Aggiunge un set in fondo alla playlist (usato da "Riprendi il DJ", poi la riproduzione riparte).
+      const next = await generateSet(reason);
       status('Preparo il prossimo set in coda…');
-      await addPlaylistItems(tracks.map(t => t.uri));
-      tracks.forEach(t => t.section = title);
-      mix.tracks.push(...tracks); saveMix();
+      await addPlaylistItems(next.tracks.map(t => t.uri));
+      next.tracks.forEach(t => t.section = next.title);
+      mix.tracks.push(...next.tracks); saveMix();
       nextContinueAt = 0;
-      toast('In coda: ' + title);
+      toast('In coda: ' + next.title);
     }else{
+      const first = await generateSet(reason);
+      // Il set successivo viene preparato PRIMA di far partire la musica e scritto nella playlist
+      // insieme al primo: modificare una playlist mentre Spotify la sta suonando le fa perdere
+      // il contesto (e dopo il primo brano partirebbe l'Autoplay casuale).
+      const extra = [];
+      if(cfg.autoContinue){
+        status('Preparo anche il prossimo set…');
+        try{
+          const second = await generateSet('continue', 4);
+          if(second && second.tracks.length >= 6) extra.push(second);
+        }catch(e){
+          log('prossimo set non pronto: ' + (e && e.message));
+        }
+      }
+      const tracks = first.tracks.slice();
+      extra.forEach(s => { s.tracks.forEach(t => t.section = s.title); tracks.push(...s.tracks); });
+      // Playlist "congelata" prima di partire: nessuna modifica durante la riproduzione.
       status('Parte il set…');
       await setPlaylistItems(tracks.map(t => t.uri));
-      await startPlayback(null, { contextUri: playlistUri(), offset: 0 });
-      mix = { id: Date.now(), title, intro: String(meta.intro || ''), vibe: String(meta.vibe || ''), startedAt: Date.now(), tracks, skipped:[], full:[] };
+      await startPlayback(null, { contextUri: playlistUri() });
+      status('Scaletta pronta: ' + tracks.length + ' brani');
+      mix = { id: Date.now(), title: first.title, intro: String(first.meta.intro || ''), vibe: String(first.meta.vibe || ''), startedAt: Date.now(), tracks, skipped:[], full:[] };
       saveMix(); last = null; skipStreak = 0; now = null; unknownNoticed = false; nextContinueAt = 0;
       setTimeout(tick, 1500);
-      prefetch = true;
+      if(extra.length) toast('In coda: ' + extra[0].title);
     }
     status('');
   }catch(e){
     status('');
     if(append && mix){
-      // Precaricamento fallito: niente banner invadente, riprovo tra un minuto.
+      // Precaricamento fallito: niente banner invadente, riprovo tra poco.
       nextContinueAt = Date.now() + 60000;
       log('prossimo set non pronto: ' + (e && e.message));
       toast('Non riesco a preparare il prossimo set: riprovo tra poco');
     }else handleError(e);
   }
-  finally{ busy = false; setBusy(false); render(); if(prefetch) queueNextSet(); }
+  finally{ busy = false; setBusy(false); render(); }
 }
 
 /* ============ polling, salti, riconciliazione ============ */
@@ -1073,7 +1097,6 @@ async function tick(){
         }
       }else if(unknownNoticed){ unknownNoticed = false; if($('#bResumeDJ')) banner(''); }
     }
-    maybeContinue();
   }catch(e){ if(e.code === 'NOAUTH') render(); else if(e.code === 'QUOTA' && e.scope === 'general'){ renderConn(); } }
   finally{ ticking = false; }
 }
@@ -1096,20 +1119,9 @@ function markFull(tr){
   mix.full.push(tr.id); saveMix(); skipStreak = 0;
   st.fb.push({ s:'full', artist: tr.artists[0], title: cleanTitle(tr.name), kind: tr.kind, ts: Date.now() }); st.fb = st.fb.slice(-60); saveSt();
 }
-function queueNextSet(){
-  if(!cfg.autoContinue || !mix || busy) return;
-  if(Date.now() < nextContinueAt) return;
-  makeMix('continue', { append:true });
-}
-// Precarico il prossimo set appena parte l'ultimo set in coda (o subito dopo il primo avvio):
-// così quando il set finisce i brani sono già in coda e partono nell'ordine giusto,
-// anche se nel frattempo l'app è in background o lo schermo è bloccato.
-function maybeContinue(){
-  if(!cfg.autoContinue || !mix || busy || document.hidden) return;
-  const ci = curIndex();
-  if(ci < 0) return;
-  if(mix.tracks.length - ci <= MIX_KEEP) queueNextSet();
-}
+// La playlist NON viene più modificata mentre è in riproduzione: Spotify perderebbe il contesto
+// e dopo il brano corrente partirebbe l'Autoplay. I set successivi si aggiungono prima di partire
+// (vedi makeMix) oppure con "Riprendi il DJ", che poi riavvia la playlist dal punto giusto.
 async function resumeDJ(){
   if(!mix || busy) return;
   banner(''); nextContinueAt = 0;
