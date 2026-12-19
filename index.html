@@ -206,6 +206,11 @@ dialog a{color:var(--lemon)}
     <button class="btn ghost small" id="btnReset">Azzera cronologia DJ</button>
   </div>
 
+  <h3>Registro</h3>
+  <p class="h" id="quotaNote"></p>
+  <label class="f">Ultimi eventi dell’app<textarea id="fLog" rows="6" readonly></textarea></label>
+  <div class="rowb"><button class="btn ghost small" id="btnCopyLog">Copia registro</button></div>
+
   <div class="rowb" style="margin-top:22px"><button class="btn" id="closeSettings">Fatto</button></div>
 </dialog>
 <div id="toast" role="status"></div>
@@ -232,8 +237,8 @@ const fmtT = ms => { const s = Math.max(0, Math.round(ms / 1000)); return Math.f
 const REDIRECT = location.origin + location.pathname.replace(/index\.html$/, '');
 const SCOPES = 'user-top-read user-read-recently-played user-library-read user-read-playback-state user-read-currently-playing user-modify-playback-state';
 const GROQ_DEFAULT = 'openai/gpt-oss-120b';   // Llama 3.3 70B su Groq ora è solo Enterprise
-const MIX_SIZE = 26;      // brani richiesti all'IA (alcuni vengono scartati se non esistono su Spotify)
-const MIX_KEEP = 20;      // brani tenuti nel mix
+const MIX_SIZE = 22;      // brani richiesti all'IA (alcuni vengono scartati se non esistono su Spotify)
+const MIX_KEEP = 16;      // brani tenuti nel mix
 
 let cfg = Object.assign({ clientId:'', provider:'groq', apiKey:'', model:'', baseUrl:'', novelty:35, autoContinue:true, notes:'', lbUser:'' }, store.get('dj.cfg', {}));
 let tok = store.get('dj.tok', null);
@@ -246,6 +251,31 @@ let busy = false, ticking = false, skipStreak = 0;
 const saveCfg = () => store.set('dj.cfg', cfg);
 const saveSt  = () => store.set('dj.state', st);
 const saveMix = () => store.set('dj.mix', mix);
+
+/* ============ rete: registro, timeout, ritmo delle richieste, quota ============ */
+const LOG = store.get('dj.log', []);
+function log(m){ LOG.push(new Date().toTimeString().slice(0, 8) + ' ' + m); while(LOG.length > 80) LOG.shift(); store.set('dj.log', LOG); }
+async function tfetch(url, opt, ms){
+  const c = new AbortController(), t = setTimeout(() => c.abort(), ms || 25000);
+  try{ return await fetch(url, Object.assign({}, opt, { signal: c.signal })); }
+  catch(e){ if(e && e.name === 'AbortError') throw new Error('Nessuna risposta dal servizio (tempo scaduto)'); throw e; }
+  finally{ clearTimeout(t); }
+}
+// Spotify limita il totale delle richieste delle app personali: poche alla volta e ben distanziate.
+let inflight = 0, lastStart = 0; const waiters = [];
+const GAP = globalThis.__TEST__ ? 0 : 130;
+async function slot(){
+  while(inflight >= 2) await new Promise(r => waiters.push(r));
+  inflight++;
+  const g = GAP - (Date.now() - lastStart); if(g > 0) await sleep(g);
+  lastStart = Date.now();
+}
+function release(){ inflight--; const w = waiters.shift(); if(w) w(); }
+let quotaUntil = store.get('dj.quota', 0);
+function quotaMsg(){
+  const m = Math.max(1, Math.ceil((quotaUntil - Date.now()) / 60000));
+  return 'Spotify ha messo in pausa l’app perché ha fatto troppe richieste. Riprova tra circa ' + (m >= 90 ? Math.round(m / 60) + ' ore' : m + ' minuti') + '.';
+}
 
 /* ============ autenticazione Spotify (PKCE, senza server) ============ */
 const b64url = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -265,7 +295,7 @@ async function login(){
 }
 
 async function tokenReq(params){
-  const r = await fetch('https://accounts.spotify.com/api/token', {
+  const r = await tfetch('https://accounts.spotify.com/api/token', {
     method:'POST', headers:{ 'Content-Type':'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ client_id: cfg.clientId, ...params })
   });
@@ -297,15 +327,32 @@ async function handleCallback(){
 /* ============ chiamate alle API Spotify ============ */
 async function sp(method, path, body, query, tries = 0){
   if(!tok) throw Object.assign(new Error('Spotify non collegato'), { status:401, code:'NOAUTH' });
+  if(Date.now() < quotaUntil) throw Object.assign(new Error(quotaMsg()), { status:429, code:'QUOTA' });
   if(Date.now() > tok.exp) await refresh();
   const url = new URL('https://api.spotify.com/v1' + path);
   if(query) for(const [k, v] of Object.entries(query)) if(v != null) url.searchParams.set(k, v);
-  const r = await fetch(url, { method, headers: Object.assign({ Authorization: 'Bearer ' + tok.access }, body ? { 'Content-Type':'application/json' } : {}), body: body ? JSON.stringify(body) : undefined });
+  const t0 = Date.now();
+  let r;
+  await slot();
+  if(Date.now() < quotaUntil){ release(); throw Object.assign(new Error(quotaMsg()), { status:429, code:'QUOTA' }); }   // le richieste già in coda si fermano subito
+  try{ r = await tfetch(url, { method, headers: Object.assign({ Authorization: 'Bearer ' + tok.access }, body ? { 'Content-Type':'application/json' } : {}), body: body ? JSON.stringify(body) : undefined }); }
+  catch(e){ log(method + ' ' + path + ' ERRORE ' + e.message); throw e; }
+  finally{ release(); }
+  log(method + ' ' + path + ' ' + r.status + ' ' + (Date.now() - t0) + 'ms');
   if(r.status === 204) return null;
   if(r.status === 401 && tries < 1){ await refresh(); return sp(method, path, body, query, tries + 1); }
-  if(r.status === 429 && tries < 3){ const w = Math.min(+r.headers.get('Retry-After') || 2, 15); await sleep(w * 1000 + 200); return sp(method, path, body, query, tries + 1); }
   const text = await r.text(); let j = null; try{ j = text ? JSON.parse(text) : null; }catch{}
-  if(!r.ok){ const e = new Error((j && j.error && j.error.message) || ('Spotify ' + r.status)); e.status = r.status; e.reason = j && j.error && j.error.reason; throw e; }
+  if(r.status === 429){
+    const ra = Number(r.headers.get('Retry-After'));
+    if(j && j.error && j.error.reason === 'QUOTA_EXCEEDED'){
+      quotaUntil = Date.now() + (ra > 0 ? ra : 900) * 1000; store.set('dj.quota', quotaUntil);
+      log('QUOTA_EXCEEDED: pausa di ' + Math.round((quotaUntil - Date.now()) / 1000) + 's');
+      throw Object.assign(new Error(quotaMsg()), { status:429, code:'QUOTA' });
+    }
+    if(tries < 2){ const w = Math.min(ra > 0 ? ra : 3, 12); log('429 troppo veloce: attendo ' + w + 's'); await sleep(w * 1000); return sp(method, path, body, query, tries + 1); }
+    throw Object.assign(new Error('Spotify: troppe richieste in poco tempo, riprova tra un minuto'), { status:429, code:'RATE' });
+  }
+  if(!r.ok){ const e = new Error((j && j.error && j.error.message) || ('Spotify ' + r.status)); e.status = r.status; e.reason = j && j.error && j.error.reason; log('errore ' + r.status + ': ' + e.message); throw e; }
   return j;
 }
 
@@ -319,7 +366,7 @@ const lfmSig = () => 'lb|' + (cfg.lbUser || '');
 let lfmWarned = false;
 function lfmProblem(e){ console.error(e); if(!lfmWarned){ lfmWarned = true; toast('ListenBrainz non risponde: vado avanti senza'); } }
 async function jget(url){
-  const r = await fetch(url);
+  const r = await tfetch(url, undefined, 15000);
   if(r.status === 204) return null;
   if(!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
@@ -375,27 +422,35 @@ async function similarPool(){
   pick(fresh, 5).forEach(c => c.list.forEach(n => { if(!profile.ka.has(norm(n)) && !lbAll.some(o => o.n === n)) lbAll.push({ n, tag:'like ' + c.from }); }));
   const lbPart = pick(lbAll, 12);
   // Artisti veri di Spotify nei tuoi generi che ancora non conosci
-  const gens = pick(profile.genres.slice(0, 10), 4);
-  const res = await Promise.all(gens.map(g => sp('GET', '/search', null, { q:'genre:"' + g + '"', type:'artist', limit:10, offset: Math.floor(Math.random() * 4) * 10 }).catch(() => null)));
+  const gens = pick(profile.genres.slice(0, 10), 2);
+  const gcache = store.get('dj.gcache', {});
+  const res = await Promise.all(gens.map(async g => {
+    const off = Math.floor(Math.random() * 4) * 10, key = g + '|' + off, c = gcache[key];
+    if(c && Date.now() - c.ts < 7 * 864e5) return c.names;
+    const r = await sp('GET', '/search', null, { q:'genre:"' + g + '"', type:'artist', limit:10, offset: off }).catch(e => { if(e.code === 'QUOTA') throw e; return null; });
+    const names = (((r && r.artists) || {}).items || []).map(a => a && a.name).filter(Boolean);
+    if(r){ gcache[key] = { ts: Date.now(), names }; store.set('dj.gcache', gcache); }
+    return names;
+  }));
   const gp = [];
-  res.forEach((r, i) => (((r && r.artists) || {}).items || []).forEach(a => {
-    if(a && a.name && !profile.ka.has(norm(a.name)) && !gp.some(o => o.n === a.name) && !lbPart.some(o => o.n === a.name)) gp.push({ n: a.name, tag: gens[i] });
+  res.forEach((names, i) => names.forEach(n => {
+    if(!profile.ka.has(norm(n)) && !gp.some(o => o.n === n) && !lbPart.some(o => o.n === n)) gp.push({ n, tag: gens[i] });
   }));
   return [...lbPart, ...pick(gp, 16)].map(o => o.n + ' (' + o.tag + ')');
 }
 
 async function buildProfile(force){
   const c = store.get('dj.profile', null);
-  if(!force && c && c.v === PROFILE_V && c.sig === lfmSig() && Date.now() - c.ts < 12 * 3600e3) return hydrate(c);
-  const q = (p, o) => sp('GET', p, null, o).catch(() => null);
+  if(!force && c && c.v === PROFILE_V && c.sig === lfmSig() && Date.now() - c.ts < 72 * 3600e3) return hydrate(c);
+  const q = (p, o) => sp('GET', p, null, o).catch(e => { if(e.code === 'QUOTA') throw e; return null; });
   const b1 = await Promise.all([
-    q('/me/top/artists', { time_range:'short_term', limit:50 }), q('/me/top/artists', { time_range:'medium_term', limit:50 }), q('/me/top/artists', { time_range:'long_term', limit:50 }),
-    q('/me/top/tracks',  { time_range:'short_term', limit:50 }), q('/me/top/tracks',  { time_range:'medium_term', limit:50 }), q('/me/top/tracks',  { time_range:'long_term', limit:50 }),
+    q('/me/top/artists', { time_range:'short_term', limit:50 }), null, q('/me/top/artists', { time_range:'long_term', limit:50 }),
+    q('/me/top/tracks',  { time_range:'short_term', limit:50 }), null, q('/me/top/tracks',  { time_range:'long_term', limit:50 }),
     q('/me/player/recently-played', { limit:50 }), q('/me', null)
   ]);
   const b2 = await Promise.all([
-    q('/me/tracks', { limit:50 }), q('/me/tracks', { limit:50, offset:50 }), q('/me/tracks', { limit:50, offset:100 }), q('/me/tracks', { limit:50, offset:150 }),
-    q('/me/following', { type:'artist', limit:50 }), q('/me/albums', { limit:50 }), q('/me/playlists', { limit:50 })
+    q('/me/tracks', { limit:50 }), q('/me/tracks', { limit:50, offset:50 }), null, null,
+    q('/me/following', { type:'artist', limit:50 }), null, q('/me/playlists', { limit:50 })
   ]);
   const [aS, aM, aL, tS, tM, tL, rec, me] = b1, [sv1, sv2, sv3, sv4, fol, alb, pls] = b2;
   const items = x => (x && x.items) || [];
@@ -405,7 +460,7 @@ async function buildProfile(force){
 
   // playlist create da te: nomi e un assaggio di brani
   const total = p => ((p.items && p.items.total) != null ? p.items.total : (p.tracks && p.tracks.total)) || 0;
-  const mine = items(pls).filter(p => p && me && p.owner && p.owner.id === me.id && total(p) >= 8).slice(0, 6);
+  const mine = items(pls).filter(p => p && me && p.owner && p.owner.id === me.id && total(p) >= 8).slice(0, 3);
   const plRes = await Promise.all(mine.map(p => q('/playlists/' + p.id + '/items', { limit:50 })));
   const playlists = mine.map((p, i) => ({ name: p.name, tracks: items(plRes[i]).map(x => x && (x.item || x.track)).filter(okT).map(fmt) }));
 
@@ -550,7 +605,7 @@ async function callLLM(system, user){
   if(!cfg.apiKey) throw new Error('Manca la chiave IA: aprila dalle impostazioni');
   if(cfg.provider === 'gemini'){
     const model = cfg.model || 'gemini-2.5-flash';
-    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+    const r = await tfetch('https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
       method:'POST', headers:{ 'Content-Type':'application/json', 'x-goog-api-key': cfg.apiKey },
       body: JSON.stringify({ systemInstruction:{ parts:[{ text: system }] }, contents:[{ role:'user', parts:[{ text: user }] }],
         generationConfig:{ temperature:1, responseMimeType:'application/json' } })
@@ -573,8 +628,10 @@ async function callLLM(system, user){
   }else{
     body.max_tokens = 3500;
   }
-  const r = await fetch(base + '/chat/completions', { method:'POST', headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + cfg.apiKey }, body: JSON.stringify(body) });
+  const t0 = Date.now();
+  const r = await tfetch(base + '/chat/completions', { method:'POST', headers:{ 'Content-Type':'application/json', Authorization:'Bearer ' + cfg.apiKey }, body: JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
+  log('IA ' + model + ' ' + r.status + ' ' + (Date.now() - t0) + 'ms' + (j.usage ? ' (' + j.usage.total_tokens + ' token)' : ''));
   if(!r.ok){
     const m = (j.error && (j.error.message || j.error)) || r.status;
     if(r.status === 429){ const e = new Error('Limite gratuito dell’IA raggiunto'); e.rate = true; e.wait = Math.min(+r.headers.get('retry-after') || 20, 45); throw e; }
@@ -634,22 +691,24 @@ async function resolveTrack(artist, title){
       resCache[key] = t; store.set('dj.res', resCache);
       return t;
     }
+    if(list.length) break;
   }
   return null;
 }
-async function resolveAll(list, taken, block, bad){
-  const out = []; let i = 0;
+let lastResolveErr = null;
+async function resolveAll(list, taken, block, bad, need){
+  const out = []; let i = 0; lastResolveErr = null;
   async function worker(){
-    while(i < list.length){
+    while(i < list.length && out.length < (need || 99)){
       const idx = i++, it = list[idx];
       if(!it || !it.artist || !it.title) continue;
       let r = null;
       try{ r = await resolveTrack(String(it.artist), String(it.title)); }
-      catch(e){ if(e.status === 401 || e.status === 403) throw e; }
+      catch(e){ if(e.code === 'QUOTA' || e.status === 401 || e.status === 403) throw e; lastResolveErr = e.message; }
       if(r) out.push(Object.assign({}, r, { _i: idx, why: it.note || '' }));
     }
   }
-  await Promise.all(Array.from({ length: 4 }, worker));
+  await Promise.all(Array.from({ length: 2 }, worker));
   out.sort((a, b) => a._i - b._i);
   const seen = new Set([...taken.map(t => t.k), ...(block || [])]), per = {};
   taken.forEach(t => { const a = norm(t.artists[0]); per[a] = (per[a] || 0) + 1; });
@@ -666,26 +725,27 @@ function classify(t){
 }
 
 /* ============ riproduzione ============ */
-async function pickDevice(){
+let devCache = null;
+async function pickDevice(force){
+  if(!force && devCache && Date.now() - devCache.ts < 5 * 60e3) return devCache.dev;
   const r = await sp('GET', '/me/player/devices');
   const d = ((r && r.devices) || []).filter(x => !x.is_restricted);
   const dev = d.find(x => x.is_active) || d.find(x => x.type === 'Smartphone') || d[0];
   if(!dev) throw Object.assign(new Error('Nessun dispositivo Spotify'), { code:'NO_DEVICE' });
+  devCache = { dev, ts: Date.now() };
   return dev;
 }
 async function startPlayback(uris){
-  const dev = await pickDevice();
-  const q = { device_id: dev.id };
-  await sp('PUT', '/me/player/shuffle', null, Object.assign({ state:'false' }, q)).catch(() => {});
-  try{ await sp('PUT', '/me/player/play', { uris }, q); }
+  let dev = await pickDevice();
+  try{ await sp('PUT', '/me/player/play', { uris }, { device_id: dev.id }); }
   catch(e){
     if(e.status !== 404) throw e;
+    devCache = null; dev = await pickDevice(true);      // il dispositivo può essere cambiato: lo cerco di nuovo
     await sp('PUT', '/me/player', { device_ids:[dev.id], play:false });
     await sleep(700);
-    await sp('PUT', '/me/player/play', { uris }, q);
+    await sp('PUT', '/me/player/play', { uris }, { device_id: dev.id });
   }
-  sp('PUT', '/me/player/shuffle', null, Object.assign({ state:'false' }, q)).catch(() => {});
-  sp('PUT', '/me/player/repeat', null, Object.assign({ state:'off' }, q)).catch(() => {});
+  sp('PUT', '/me/player/shuffle', null, { state:'false', device_id: dev.id }).catch(() => {});
 }
 
 /* ============ creazione del mix ============ */
@@ -693,6 +753,8 @@ async function makeMix(reason, opts){
   const append = !!(opts && opts.append);
   if(busy) return; busy = true; setBusy(true); banner('');
   try{
+    if(Date.now() < quotaUntil) throw Object.assign(new Error(quotaMsg()), { status:429, code:'QUOTA' });
+    log('mix: ' + reason);
     status('Ascolto i tuoi gusti…');
     profile = await buildProfile(false); profStat(); warmSimilar();
     const hint = $('#hint').value.trim();
@@ -702,16 +764,17 @@ async function makeMix(reason, opts){
     const dc = {}; st.dislikes.forEach(d => { dc[d.a] = (dc[d.a] || 0) + 1; });
     const bad = new Set(Object.keys(dc).filter(a => dc[a] >= 2));
     status('Cerco artisti da scoprire…');
-    const sim = await similarPool().catch(() => []);
-    for(let attempt = 0; attempt < 2 && taken.length < 16; attempt++){
+    const sim = await similarPool().catch(e => { if(e.code === 'QUOTA') throw e; return []; });
+    for(let attempt = 0; attempt < 2 && taken.length < 11; attempt++){
       status(attempt ? 'Ancora un giro tra gli scaffali…' : 'Il DJ sceglie i dischi…');
       const d = await askDJ(reason, hint, taken.map(t => t.artists[0] + ' - ' + cleanTitle(t.name)), sim);
       meta = meta || d;
       status('Cerco i brani su Spotify…');
-      const got = await resolveAll(d.tracks, taken, block, bad);
+      const got = await resolveAll(d.tracks, taken, block, bad, MIX_KEEP - taken.length + 2);
+      log('IA: ' + d.tracks.length + ' brani proposti, ' + got.length + ' trovati su Spotify');
       taken.push(...got);
     }
-    if(taken.length < 6) throw new Error('Il DJ ha sbagliato troppi titoli. Riprova.');
+    if(taken.length < 6) throw new Error('Il DJ ha proposto ' + (meta ? meta.tracks.length : 0) + ' brani ma su Spotify ne ho trovati solo ' + taken.length + (lastResolveErr ? ' (' + lastResolveErr + ')' : '') + '. Riprova.');
     let tracks = taken.slice(0, MIX_KEEP).map(t => Object.assign(t, { kind: classify(t) }));
     const fk = tracks.findIndex(t => t.kind === 'known');
     if(fk > 0) tracks.unshift(tracks.splice(fk, 1)[0]);
@@ -747,6 +810,7 @@ function findMixTrack(item){
 }
 function curIndex(){ if(!now) return -1; const t = findMixTrack(now.item); return t ? mix.tracks.indexOf(t) : -1; }
 
+function schedulePoll(){ setTimeout(async () => { await tick(); schedulePoll(); }, (now && now.playing) ? 10000 : 30000); }
 async function tick(){
   if(ticking || document.hidden || !tok) return;
   ticking = true;
@@ -767,8 +831,8 @@ async function tick(){
 }
 function onTrackChange(prev){
   const tr = findMixTrack(prev.item); if(!tr) return;
-  if(prev.duration - prev.progress < 9000) markFull(tr);
-  else if(prev.progress < Math.min(30000, prev.duration * 0.35)) markSkip(tr);
+  if(prev.duration - prev.progress < 14000) markFull(tr);
+  else if(prev.progress < Math.min(25000, prev.duration * 0.35)) markSkip(tr);
   else if(prev.progress > prev.duration * 0.6) markFull(tr);
   else skipStreak = 0;
 }
@@ -852,25 +916,30 @@ function bannerSkips(){
 }
 function handleError(e){
   console.error(e);
+  log('ERRORE: ' + (e && e.message));
   status('');
-  if(e.code === 'NO_DEVICE' || (e.status === 404 && /device/i.test(e.message))){
-    banner('<p>Non vedo il tuo iPhone su Spotify. Apri l’app Spotify, fai partire un brano per un secondo, poi torna qui.</p><div class="row"><a class="btn small" href="spotify://">Apri Spotify</a><button class="btn ghost small" id="bRetry">Riprova</button></div>');
-    $('#bRetry').onclick = () => makeMix(mix ? 'again' : 'first');
+  const retry = '<button class="btn small" id="bRetry">Riprova</button>';
+  const logb = '<button class="btn ghost small" id="bLog">Vedi registro</button>';
+  if(e.code === 'QUOTA'){
+    banner('<p>' + esc(e.message) + '</p><div class="row">' + logb + '</div>');
+  }else if(e.code === 'NO_DEVICE' || (e.status === 404 && /device/i.test(e.message))){
+    banner('<p>Non vedo il tuo iPhone su Spotify. Apri l’app Spotify, fai partire un brano per un secondo, poi torna qui.</p><div class="row"><a class="btn small" href="spotify://">Apri Spotify</a>' + retry.replace('btn small', 'btn ghost small') + '</div>');
   }else if(e.status === 403){
-    banner('<p>Spotify ha rifiutato la richiesta. Controlla che l’app sia in modalità Personal, che il suo proprietario abbia Premium e che il Redirect URI sia identico.</p>');
+    banner('<p>Spotify ha rifiutato la richiesta (403). Controlla che l’app sia in modalità Personal, che il suo proprietario abbia Premium e che il tuo account sia tra gli utenti autorizzati.</p><div class="row">' + logb + '</div>');
   }else if(e.code === 'NOAUTH'){
     banner('<p>' + esc(e.message) + '</p>');
   }else{
-    banner('<p>' + esc(e.message || 'Qualcosa è andato storto') + '</p><div class="row"><button class="btn small" id="bRetry">Riprova</button></div>');
-    $('#bRetry').onclick = () => makeMix(mix ? 'again' : 'first');
+    banner('<p>' + esc(e.message || 'Qualcosa è andato storto') + '</p><div class="row">' + retry + logb + '</div>');
   }
+  const r = $('#bRetry'); if(r) r.onclick = () => makeMix(mix ? 'again' : 'first');
+  const l = $('#bLog'); if(l) l.onclick = openSettings;
 }
 const KIND = { known:'tuo', familiar:'artista tuo', discovery:'scoperta' };
 
 function renderConn(){
   const on = !!tok;
   $('#dot').classList.toggle('on', on);
-  $('#conn').textContent = !on ? 'Spotify non collegato' : (now && now.device ? 'Su ' + now.device : 'Spotify collegato');
+  $('#conn').textContent = !on ? 'Spotify non collegato' : (Date.now() < quotaUntil ? 'Spotify in pausa' : (now && now.device ? 'Su ' + now.device : 'Spotify collegato'));
 }
 function renderSetup(){
   const el = $('#setup');
@@ -953,7 +1022,8 @@ function openSettings(){
   $('#fRedirect').value = REDIRECT; $('#fClient').value = cfg.clientId; $('#fProv').value = cfg.provider; $('#fKey').value = cfg.apiKey;
   $('#fModel').value = cfg.model; $('#fBase').value = cfg.baseUrl; $('#fNov').value = cfg.novelty; $('#novOut').textContent = cfg.novelty + '%'; $('#fAuto').checked = cfg.autoContinue;
   $('#fNotes').value = cfg.notes; $('#fLbUser').value = cfg.lbUser; profStat();
-  syncProv(); $('#settings').showModal();
+  $('#fLog').value = LOG.join('\n'); $('#quotaNote').textContent = Date.now() < quotaUntil ? quotaMsg() : '';
+  syncProv(); $('#settings').showModal(); $('#fLog').scrollTop = 1e6;
 }
 function readSettings(){
   cfg.clientId = $('#fClient').value.trim(); cfg.provider = $('#fProv').value; cfg.apiKey = $('#fKey').value.trim();
@@ -967,6 +1037,7 @@ function wire(){
   $('#settings').addEventListener('close', () => { readSettings(); });
   ['fClient','fKey','fModel','fBase','fNov','fAuto','fNotes','fLbUser'].forEach(id => $('#' + id).addEventListener('input', readSettings));
   $('#fProv').addEventListener('change', () => { syncProv(); readSettings(); });
+  $('#btnCopyLog').onclick = async () => { try{ await navigator.clipboard.writeText(LOG.join('\n')); toast('Registro copiato'); }catch{ $('#fLog').select(); toast('Selezionato: copialo a mano'); } };
   $('#copyRedirect').onclick = async () => { try{ await navigator.clipboard.writeText(REDIRECT); toast('Indirizzo copiato'); }catch{ $('#fRedirect').select(); toast('Selezionato: copialo a mano'); } };
   $('#btnLogin').onclick = () => { readSettings(); login(); };
   $('#btnLogout').onclick = () => { tok = null; store.del('dj.tok'); now = null; last = null; render(); toast('Spotify scollegato'); };
@@ -975,7 +1046,7 @@ function wire(){
   $('#platter').onclick = () => { if(!ready()){ openSettings(); return; } makeMix(mix ? 'again' : 'first'); };
   $('#queue').addEventListener('click', e => { const li = e.target.closest('li.t'); if(li) playFrom(+li.dataset.i); });
   document.addEventListener('visibilitychange', async () => { if(!document.hidden){ await tick(); await reconcile(); } });
-  setInterval(tick, 4000);
+  schedulePoll();
   setInterval(tickBar, 500);
 }
 
