@@ -194,10 +194,9 @@ dialog a{color:var(--lemon)}
   </label>
   <p class="h" id="profStat"></p>
 
-  <h3>Last.fm (facoltativo)</h3>
-  <p class="h">Con la sola chiave API il DJ pesca artisti simili ai tuoi preferiti, reali e verificati. Se ascolti con Last.fm collegato a Spotify, aggiungi anche il nome utente: così vede tutta la tua storia e non solo gli ultimi mesi. Chiave gratuita su <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">last.fm/api/account/create</a>.</p>
-  <label class="f">Chiave API Last.fm<input id="fLfmKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-  <label class="f">Nome utente Last.fm<input id="fLfmUser" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+  <h3>ListenBrainz (facoltativo)</h3>
+  <p class="h">Gli artisti da scoprire il DJ li trova da solo, senza account. Se invece hai collegato Spotify a <a href="https://listenbrainz.org" target="_blank" rel="noopener">listenbrainz.org</a> (gratuito), scrivi qui il tuo nome utente: il DJ legge la tua storia di ascolti completa e non solo gli ultimi mesi.</p>
+  <label class="f">Nome utente ListenBrainz<input id="fLbUser" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
 
   <h3>Il tuo DJ</h3>
   <label class="f">Quante scoperte: <b id="novOut"></b><input id="fNov" type="range" min="10" max="70" step="5"></label>
@@ -236,7 +235,7 @@ const GROQ_DEFAULT = 'openai/gpt-oss-120b';   // Llama 3.3 70B su Groq ora è so
 const MIX_SIZE = 26;      // brani richiesti all'IA (alcuni vengono scartati se non esistono su Spotify)
 const MIX_KEEP = 20;      // brani tenuti nel mix
 
-let cfg = Object.assign({ clientId:'', provider:'groq', apiKey:'', model:'', baseUrl:'', novelty:35, autoContinue:true, notes:'', lfmKey:'', lfmUser:'' }, store.get('dj.cfg', {}));
+let cfg = Object.assign({ clientId:'', provider:'groq', apiKey:'', model:'', baseUrl:'', novelty:35, autoContinue:true, notes:'', lbUser:'' }, store.get('dj.cfg', {}));
 let tok = store.get('dj.tok', null);
 let st  = Object.assign({ recent:[], history:[], fb:[], likes:[], dislikes:[] }, store.get('dj.state', {}));
 let mix = store.get('dj.mix', null);
@@ -316,35 +315,73 @@ const shuffle = a => { const b = (a || []).slice(); for(let i = b.length - 1; i 
 const pick = (a, n) => shuffle(a).slice(0, n);
 const uniq = a => [...new Set(a)];
 function hydrate(p){ p.ka = new Set(p.knownArtists); p.kt = new Set(p.knownTracks); return p; }
-const lfmSig = () => (cfg.lfmKey ? 'k' : '') + '|' + (cfg.lfmUser || '');
+const lfmSig = () => 'lb|' + (cfg.lbUser || '');
 let lfmWarned = false;
-function lfmProblem(e){ console.error(e); if(!lfmWarned){ lfmWarned = true; toast('Last.fm non risponde: vado avanti senza'); } }
-async function lfm(method, params){
-  const u = new URL('https://ws.audioscrobbler.com/2.0/');
-  u.search = new URLSearchParams(Object.assign({ method, api_key: cfg.lfmKey, format:'json' }, params)).toString();
-  const r = await fetch(u);
-  const j = await r.json();
-  if(j.error) throw new Error(j.message || ('Last.fm ' + j.error));
-  return j;
+function lfmProblem(e){ console.error(e); if(!lfmWarned){ lfmWarned = true; toast('ListenBrainz non risponde: vado avanti senza'); } }
+async function jget(url){
+  const r = await fetch(url);
+  if(r.status === 204) return null;
+  if(!r.ok) throw new Error('HTTP ' + r.status);
+  return r.json();
 }
-// Artisti reali simili ai preferiti (Last.fm): servono per le scoperte, così non si inventa niente.
-const lfmSimCache = store.get('dj.lfmsim', {});
-async function similarPool(){
-  if(!cfg.lfmKey || !profile) return [];
-  const seeds = pick(uniq([...profile.artistsLong.slice(0, 30), ...(profile.lfm ? profile.lfm.artists.slice(0, 30) : [])]), 5);
-  const lists = await Promise.all(seeds.map(async a => {
-    const c = lfmSimCache[norm(a)];
-    if(c && Date.now() - c.ts < 14 * 864e5) return c.list;
+
+// Artisti simili: ListenBrainz (gratuito, senza chiave) in sottofondo + ricerca per genere su Spotify.
+const LB_ALGOS = ['session_based_days_9000_session_300_contribution_5_threshold_15_limit_50_skip_30', 'session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30'];
+let lbAlgo = store.get('dj.lbalgo', null);
+const lbMbid = store.get('dj.mbid', {});
+const lbSim = store.get('dj.lbsim', {});
+let warming = false, lbFails = 0;
+async function mbidOf(name){
+  const k = norm(name);
+  if(k in lbMbid) return lbMbid[k];
+  const j = await jget('https://musicbrainz.org/ws/2/artist/?query=' + encodeURIComponent('artist:"' + name.replace(/"/g, ' ') + '"') + '&fmt=json&limit=3');
+  const hit = ((j && j.artists) || []).find(a => a.score >= 90 && norm(a.name) === k) || null;
+  lbMbid[k] = hit ? hit.id : null; store.set('dj.mbid', lbMbid);
+  return lbMbid[k];
+}
+async function lbSimilarOf(mbid){
+  for(const al of (lbAlgo ? [lbAlgo] : LB_ALGOS)){
     try{
-      const j = await lfm('artist.getsimilar', { artist: a, limit: 15, autocorrect: 1 });
-      const list = (((j.similarartists || {}).artist) || []).map(x => x.name);
-      lfmSimCache[norm(a)] = { ts: Date.now(), list }; store.set('dj.lfmsim', lfmSimCache);
-      return list;
-    }catch(e){ lfmProblem(e); return []; }
+      const j = await jget('https://labs.api.listenbrainz.org/similar-artists/json?artist_mbid=' + mbid + '&algorithm=' + al);
+      const arr = Array.isArray(j) ? j : ((j && j.data) || []);
+      if(arr.length && !lbAlgo){ lbAlgo = al; store.set('dj.lbalgo', al); }
+      if(arr.length || lbAlgo) return arr.map(x => x.name).filter(Boolean).slice(0, 20);
+    }catch(e){ if(lbAlgo) throw e; }
+  }
+  return [];
+}
+// Scalda la cache in sottofondo, un artista al secondo (limite di MusicBrainz), senza far aspettare i mix.
+async function warmSimilar(){
+  if(warming || lbFails >= 3 || !profile) return;
+  warming = true;
+  try{
+    const todo = profile.artistsLong.slice(0, 25).filter(a => { const c = lbSim[norm(a)]; return !(c && Date.now() - c.ts < 30 * 864e5); }).slice(0, 8);
+    for(const a of todo){
+      try{
+        const t0 = Date.now();
+        const id = await mbidOf(a);
+        const list = id ? await lbSimilarOf(id) : [];
+        lbSim[norm(a)] = { ts: Date.now(), from: a, list }; store.set('dj.lbsim', lbSim);
+        lbFails = 0;
+        if(Date.now() - t0 < 1100) await sleep(1100 - (Date.now() - t0));
+      }catch(e){ console.error(e); if(++lbFails >= 3) break; await sleep(1500); }
+    }
+  }finally{ warming = false; }
+}
+async function similarPool(){
+  if(!profile) return [];
+  const fresh = Object.values(lbSim).filter(c => c.list && c.list.length && Date.now() - c.ts < 30 * 864e5);
+  const lbAll = [];
+  pick(fresh, 5).forEach(c => c.list.forEach(n => { if(!profile.ka.has(norm(n)) && !lbAll.some(o => o.n === n)) lbAll.push({ n, tag:'like ' + c.from }); }));
+  const lbPart = pick(lbAll, 12);
+  // Artisti veri di Spotify nei tuoi generi che ancora non conosci
+  const gens = pick(profile.genres.slice(0, 10), 4);
+  const res = await Promise.all(gens.map(g => sp('GET', '/search', null, { q:'genre:"' + g + '"', type:'artist', limit:10, offset: Math.floor(Math.random() * 4) * 10 }).catch(() => null)));
+  const gp = [];
+  res.forEach((r, i) => (((r && r.artists) || {}).items || []).forEach(a => {
+    if(a && a.name && !profile.ka.has(norm(a.name)) && !gp.some(o => o.n === a.name) && !lbPart.some(o => o.n === a.name)) gp.push({ n: a.name, tag: gens[i] });
   }));
-  const out = [];
-  lists.forEach((l, i) => l.forEach(n => { if(!profile.ka.has(norm(n)) && !out.some(o => o.n === n)) out.push({ n, from: seeds[i] }); }));
-  return pick(out, 24).map(o => o.n + ' (like ' + o.from + ')');
+  return [...lbPart, ...pick(gp, 16)].map(o => o.n + ' (' + o.tag + ')');
 }
 
 async function buildProfile(force){
@@ -372,17 +409,18 @@ async function buildProfile(force){
   const plRes = await Promise.all(mine.map(p => q('/playlists/' + p.id + '/items', { limit:50 })));
   const playlists = mine.map((p, i) => ({ name: p.name, tracks: items(plRes[i]).map(x => x && (x.item || x.track)).filter(okT).map(fmt) }));
 
-  // Last.fm: storia completa, se hai messo il tuo utente
+  // ListenBrainz: storia completa, se hai messo il tuo utente
   let lf = null;
-  if(cfg.lfmKey && cfg.lfmUser){
+  if(cfg.lbUser){
     try{
-      const [a, t, l] = await Promise.all([
-        lfm('user.gettopartists', { user: cfg.lfmUser, period:'overall', limit:60 }),
-        lfm('user.gettoptracks', { user: cfg.lfmUser, period:'overall', limit:60 }),
-        lfm('user.getlovedtracks', { user: cfg.lfmUser, limit:50 })
+      const u = encodeURIComponent(cfg.lbUser);
+      const [a, t] = await Promise.all([
+        jget('https://api.listenbrainz.org/1/stats/user/' + u + '/artists?range=all_time&count=60'),
+        jget('https://api.listenbrainz.org/1/stats/user/' + u + '/recordings?range=all_time&count=60')
       ]);
-      const tr = arr => (arr || []).filter(x => x && x.artist).map(x => ({ a: x.artist.name, n: x.name }));
-      lf = { artists: (((a.topartists || {}).artist) || []).map(x => x.name), tracks: tr((t.toptracks || {}).track), loved: tr((l.lovedtracks || {}).track) };
+      const arts = (((a || {}).payload || {}).artists || []).map(x => x.artist_name).filter(Boolean);
+      const trs = (((t || {}).payload || {}).recordings || []).filter(x => x.artist_name && x.track_name).map(x => ({ a: x.artist_name, n: x.track_name }));
+      if(arts.length || trs.length) lf = { artists: arts, tracks: trs, loved: [] };
     }catch(e){ lfmProblem(e); }
   }
 
@@ -426,7 +464,7 @@ async function buildProfile(force){
 function profStat(){
   const el = $('#profStat'); if(!el) return;
   const p = store.get('dj.profile', null);
-  el.textContent = p ? 'Il DJ conosce ' + p.knownArtists.length + ' artisti e ' + p.knownTracks.length + ' brani tuoi, ' + p.playlists.length + ' tue playlist' + (p.lfm ? ' e la tua storia su Last.fm' : '') + '.' : 'Il DJ leggerà i tuoi gusti al primo mix.';
+  el.textContent = p ? 'Il DJ conosce ' + p.knownArtists.length + ' artisti e ' + p.knownTracks.length + ' brani tuoi, ' + p.playlists.length + ' tue playlist' + (p.lfm ? ' e la tua storia su ListenBrainz' : '') + '.' : 'Il DJ leggerà i tuoi gusti al primo mix.';
 }
 
 /* ============ il cervello: l’IA sceglie i brani ============ */
@@ -473,7 +511,6 @@ function buildPrompt(reason, hint, extraAvoid, sim){
     p.playlists.length ? 'Playlists they made: ' + p.playlists.map(x => x.name + (x.tracks.length ? ' (e.g. ' + pick(x.tracks, 2).join(' / ') + ')' : '')).join('; ') : '',
     'Favourite albums: ' + pick(p.albums, 8).join('; '),
     'Tracks they love (sample): ' + pick(p.tracksPool, 26).join('; '),
-    lf && lf.loved.length ? 'Loved on Last.fm (sample): ' + pick(lf.loved, 8).join('; ') : '',
     'Played recently: ' + p.recent.slice(0, 12).join('; '),
     st.likes.length ? 'They explicitly liked (give more like these): ' + st.likes.slice(-12).map(l => l.n).join('; ') : '',
     st.dislikes.length ? 'They rejected (never again, avoid this kind of thing): ' + st.dislikes.slice(-15).map(l => l.n).join('; ') : '',
@@ -493,7 +530,7 @@ function buildPrompt(reason, hint, extraAvoid, sim){
     'Mix:',
     '- ' + known + ' tracks "known": songs from the listener\'s own favourites listed above (exact artist and title).',
     '- ' + fam + ' tracks "familiar_artist": a song they have probably NOT heard yet, by an artist from their favourites (deep cut, album track, other era or a recent release).',
-    '- ' + disc + ' tracks "discovery": artists that do NOT appear anywhere above. They should sit next to the listener\'s taste but feel fresh.' + (sim && sim.length ? ' Pick most of them from this list of real artists similar to their favourites (the listener probably does not know them yet; choose their best-known or most fitting song): ' + sim.join(', ') + '. You may add a few others.' : ''),
+    '- ' + disc + ' tracks "discovery": artists that do NOT appear anywhere above. They should sit next to the listener\'s taste but feel fresh.' + (sim && sim.length ? ' Pick most of them from this list of real artists close to their taste (they exist on Spotify and the listener probably does not know them yet; choose their most fitting song): ' + sim.join(', ') + '. You may add a few others.' : ''),
     'Include 2 wildcards among the discoveries: unusual, surprising, from another country or era, still plausible for this person. Ideas for the wildcards, only if they fit this listener (otherwise ignore): ' + pick(LENSES, 2).join('; ') + '.',
     'Open with a "known" track that hooks them. Max 2 tracks per artist. Never use anything from the AVOID list.',
     '',
@@ -657,14 +694,14 @@ async function makeMix(reason, opts){
   if(busy) return; busy = true; setBusy(true); banner('');
   try{
     status('Ascolto i tuoi gusti…');
-    profile = await buildProfile(false); profStat();
+    profile = await buildProfile(false); profStat(); warmSimilar();
     const hint = $('#hint').value.trim();
     const taken = [];
     let meta = null;
     const block = new Set([...st.recent.map(r => r.k), ...st.dislikes.map(d => d.k)]);
     const dc = {}; st.dislikes.forEach(d => { dc[d.a] = (dc[d.a] || 0) + 1; });
     const bad = new Set(Object.keys(dc).filter(a => dc[a] >= 2));
-    if(cfg.lfmKey) status('Cerco artisti simili ai tuoi…');
+    status('Cerco artisti da scoprire…');
     const sim = await similarPool().catch(() => []);
     for(let attempt = 0; attempt < 2 && taken.length < 16; attempt++){
       status(attempt ? 'Ancora un giro tra gli scaffali…' : 'Il DJ sceglie i dischi…');
@@ -915,20 +952,20 @@ function openSettings(){
   if($('#settings').open) return;
   $('#fRedirect').value = REDIRECT; $('#fClient').value = cfg.clientId; $('#fProv').value = cfg.provider; $('#fKey').value = cfg.apiKey;
   $('#fModel').value = cfg.model; $('#fBase').value = cfg.baseUrl; $('#fNov').value = cfg.novelty; $('#novOut').textContent = cfg.novelty + '%'; $('#fAuto').checked = cfg.autoContinue;
-  $('#fNotes').value = cfg.notes; $('#fLfmKey').value = cfg.lfmKey; $('#fLfmUser').value = cfg.lfmUser; profStat();
+  $('#fNotes').value = cfg.notes; $('#fLbUser').value = cfg.lbUser; profStat();
   syncProv(); $('#settings').showModal();
 }
 function readSettings(){
   cfg.clientId = $('#fClient').value.trim(); cfg.provider = $('#fProv').value; cfg.apiKey = $('#fKey').value.trim();
   cfg.model = $('#fModel').value.trim(); cfg.baseUrl = $('#fBase').value.trim(); cfg.novelty = +$('#fNov').value; cfg.autoContinue = $('#fAuto').checked;
-  cfg.notes = $('#fNotes').value.trim().slice(0, 500); cfg.lfmKey = $('#fLfmKey').value.trim(); cfg.lfmUser = $('#fLfmUser').value.trim(); lfmWarned = false;
+  cfg.notes = $('#fNotes').value.trim().slice(0, 500); cfg.lbUser = $('#fLbUser').value.trim(); lfmWarned = false;
   $('#novOut').textContent = cfg.novelty + '%'; saveCfg(); renderSetup(); renderPlatter();
 }
 function wire(){
   $('#openSettings').onclick = openSettings;
   $('#closeSettings').onclick = () => { readSettings(); $('#settings').close(); };
   $('#settings').addEventListener('close', () => { readSettings(); });
-  ['fClient','fKey','fModel','fBase','fNov','fAuto','fNotes','fLfmKey','fLfmUser'].forEach(id => $('#' + id).addEventListener('input', readSettings));
+  ['fClient','fKey','fModel','fBase','fNov','fAuto','fNotes','fLbUser'].forEach(id => $('#' + id).addEventListener('input', readSettings));
   $('#fProv').addEventListener('change', () => { syncProv(); readSettings(); });
   $('#copyRedirect').onclick = async () => { try{ await navigator.clipboard.writeText(REDIRECT); toast('Indirizzo copiato'); }catch{ $('#fRedirect').select(); toast('Selezionato: copialo a mano'); } };
   $('#btnLogin').onclick = () => { readSettings(); login(); };
@@ -945,7 +982,7 @@ function wire(){
 async function init(){
   await handleCallback();
   wire(); render();
-  if(tok){ tick(); buildProfile(false).then(p => profile = p).catch(() => {}); }
+  if(tok){ tick(); buildProfile(false).then(p => { profile = p; warmSimilar(); }).catch(() => {}); }
 }
 if(!globalThis.__TEST__) init();
 </script>
