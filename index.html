@@ -402,7 +402,7 @@ async function sp(method, path, body, query, tries = 0){
 }
 
 /* ============ profilo dei gusti ============ */
-const PROFILE_V = 4;
+const PROFILE_V = 5;
 const shuffle = a => { const b = (a || []).slice(); for(let i = b.length - 1; i > 0; i--){ const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; };
 const pick = (a, n) => shuffle(a).slice(0, n);
 const uniq = a => [...new Set(a)];
@@ -576,6 +576,11 @@ async function buildProfile(force){
   const savedAlb = items(alb).map(i => i && i.album).filter(a => a && a.name && a.artists && a.artists.length).map(a => a.name + ' (' + a.artists[0].name + ')');
 
   const ka = new Set(), kt = new Set();
+  const artistIds = {};
+  const addArtistId = a => { if(a && a.id && a.name) artistIds[norm(a.name)] = a.id; };
+  [aS, aM, aL].forEach(x => items(x).forEach(addArtistId));
+  followed.forEach(addArtistId);
+  allT.forEach(t => (t.artists || []).forEach(addArtistId));
   allT.forEach(t => { t.artists.forEach(a => ka.add(norm(a.name))); kt.add(tkey(t.artists[0].name, t.name)); });
   [aS, aM, aL].forEach(x => items(x).forEach(a => ka.add(norm(a.name))));
   followed.forEach(a => ka.add(norm(a.name)));
@@ -595,6 +600,7 @@ async function buildProfile(force){
     playlists: playlists.map(p => ({ name: p.name, tracks: p.tracks.slice(0, 6) })),
     lb: lf ? { artists: lf.artists, tracks: lf.tracks.map(t => t.a + ' - ' + t.n), loved: lf.loved.map(t => t.a + ' - ' + t.n) } : null,
     pool: [...poolMap.values()].slice(0, 400),
+    artistIds,
     knownArtists: [...ka], knownTracks: [...kt] };
   store.set('dj.profile', p);
   return hydrate(p);
@@ -860,6 +866,60 @@ function fillFromPool(taken, need){
   }
   return taken;
 }
+// Brani mai sentiti ma di artisti che già conosci: legge il catalogo (album) degli artisti
+// del profilo senza usare /search. Risultato in cache 7 giorni per artista.
+const artCache = store.get('dj.artcache', {});
+async function familiarTracks(need){
+  if(!profile || !profile.artistIds || quotaBlocked('general')) return [];
+  const block = new Set([...st.recent.slice(-80).map(r => r.k), ...st.dislikes.map(d => d.k)]);
+  const dc = {}; st.dislikes.forEach(d => { dc[d.a] = (dc[d.a] || 0) + 1; });
+  const bad = new Set(Object.keys(dc).filter(a => dc[a] >= 2));
+  const names = shuffle(Object.keys(profile.artistIds)).filter(n => !bad.has(n));
+  const out = [];
+  for(const name of names){
+    if(out.length >= need) break;
+    const id = profile.artistIds[name];
+    if(!id) continue;
+    let tracks = null;
+    const c = artCache[id];
+    if(c && Date.now() - c.ts < 7 * 864e5) tracks = c.tracks;
+    if(!tracks){
+      try{
+        const al = await sp('GET', '/artists/' + id + '/albums', null, { include_groups:'album,single', limit:10 });
+        const albums = ((al && al.items) || []).filter(a => a && a.id)
+          .sort((a, b) => (a.album_type === 'album' ? 0 : 1) - (b.album_type === 'album' ? 0 : 1)).slice(0, 2);
+        tracks = [];
+        for(const a of albums){
+          const tr = await sp('GET', '/albums/' + a.id + '/tracks', null, { limit:20 });
+          for(const t of ((tr && tr.items) || [])){
+            if(!t || !t.uri || !/^spotify:track:/.test(t.uri) || t.is_local) continue;
+            tracks.push(Object.assign({}, t, { album: a }));
+          }
+          if(tracks.length >= 24) break;
+        }
+        artCache[id] = { ts: Date.now(), tracks };
+        store.set('dj.artcache', artCache);
+      }catch(e){
+        if(e && e.code === 'QUOTA'){ log('catalogo artisti: quota finita'); break; }
+        log('catalogo artisti: ' + (e && e.message));
+        continue;
+      }
+    }
+    let here = 0;
+    for(const cnd of shuffle(tracks)){
+      if(out.length >= need || here >= 3) break;
+      const t = toTrack(cnd);
+      const artist = (t.artists && t.artists[0]) || '';
+      const k = tkey(artist, t.name);
+      if(!k || block.has(k) || profile.kt.has(k) || out.some(x => x.k === k)) continue;
+      if(/\b(live|karaoke|instrumental|remix|cover|tribute|demo)\b/.test(norm(t.name))) continue;
+      t.k = k; t.kind = 'familiar'; t.why = 'dal catalogo di ' + artist;
+      out.push(t); here++; block.add(k);
+      if(profile.uri) profile.uri.set(k, t);
+    }
+  }
+  return out;
+}
 
 /* ============ riproduzione ============ */
 let devCache = null;
@@ -992,6 +1052,13 @@ async function generateSet(reason, searchCap){
     taken.push(...got);
   }
   // I brani del profilo (URI già noti) completano il mix senza consumare ricerche.
+  // Prima provo brani mai sentiti di artisti che già conosci (catalogo album, zero /search).
+  if(taken.length < MIX_KEEP && !quotaBlocked('general')){
+    status('Cerco brani mai sentiti dei tuoi artisti…');
+    const famNeed = Math.max(3, Math.round(MIX_KEEP * cfg.novelty / 100));
+    try{ taken.push(...await familiarTracks(Math.min(MIX_KEEP - taken.length, famNeed))); }
+    catch(e){ log('catalogo artisti: ' + (e && e.message)); }
+  }
   if(taken.length < MIX_KEEP) fillFromPool(taken, MIX_KEEP);
   if(taken.length < 6) throw new Error('Non ho trovato abbastanza brani' + (lastResolveErr ? ' (' + lastResolveErr + ')' : '') + '. Riprova o rileggi i tuoi gusti nelle impostazioni.');
   if(!meta) meta = { set_title:'Il tuo giro', intro:'Pesco dai tuoi ascolti, con qualche deviazione.', vibe:'from your library', tracks: [] };
@@ -1004,6 +1071,20 @@ async function generateSet(reason, searchCap){
   tracks.forEach(t => st.recent.push({ k: t.k, n: t.artists[0] + ' - ' + cleanTitle(t.name) }));
   st.recent = st.recent.slice(-300); saveSt();
   return { tracks, title, meta };
+}
+// Set di riserva senza IA (es. limite gratuito raggiunto): artisti tuoi + pool locale.
+async function fallbackSet(){
+  const taken = [];
+  try{ taken.push(...await familiarTracks(Math.min(MIX_KEEP, 10))); }catch(e){ log('catalogo artisti: ' + (e && e.message)); }
+  if(taken.length < MIX_KEEP) fillFromPool(taken, MIX_KEEP);
+  if(taken.length < 6) return null;
+  const tracks = taken.slice(0, MIX_KEEP).map(t => Object.assign(t, { kind: classify(t) }));
+  const title = 'Ancora dal tuo giro';
+  st.history.push({ title, vibe:'more from your artists', ts: Date.now() });
+  st.history = st.history.slice(-12);
+  tracks.forEach(t => st.recent.push({ k: t.k, n: t.artists[0] + ' - ' + cleanTitle(t.name) }));
+  st.recent = st.recent.slice(-300); saveSt();
+  return { tracks, title, meta:{ set_title:title, intro:'Pesco dal catalogo dei tuoi artisti, con qualche brano che non hai ancora sentito.', vibe:'more from your artists', tracks:[] } };
 }
 async function makeMix(reason, opts){
   const append = !!(opts && opts.append);
@@ -1034,7 +1115,12 @@ async function makeMix(reason, opts){
           const second = await generateSet('continue', 4);
           if(second && second.tracks.length >= 6) extra.push(second);
         }catch(e){
-          log('prossimo set non pronto: ' + (e && e.message));
+          log('prossimo set senza IA: ' + (e && e.message));
+          // Se l’IA gratuita è al limite, il secondo set si costruisce dal catalogo dei tuoi artisti.
+          try{
+            const second = await fallbackSet();
+            if(second) extra.push(second);
+          }catch(e2){ log('prossimo set non pronto: ' + (e2 && e2.message)); }
         }
       }
       const tracks = first.tracks.slice();
@@ -1129,8 +1215,7 @@ async function resumeDJ(){
   await makeMix('continue', { append:true });
   if(mix && mix.tracks.length > before){
     try{
-      // Riparte dal primo brano del nuovo set, dentro la playlist del DJ.
-      await setPlaylistItems(mix.tracks.map(t => t.uri));
+      // La playlist è già stata aggiornata da makeMix: riparte dal primo brano del nuovo set.
       await startPlayback(null, { contextUri: playlistUri(), offset: before });
       last = null; setTimeout(tick, 1200);
     }catch(e){ handleError(e); }
@@ -1282,19 +1367,20 @@ function tickBar(){
   $('#barI').style.width = (now.duration ? p / now.duration * 100 : 0) + '%';
   $('#tmA').textContent = fmtT(p); $('#tmB').textContent = fmtT(now.duration);
 }
+function kindOf(t){ return t && KIND[t.kind] ? t.kind : (profile && t && t.k ? classify(t) : 'known'); }
 function renderQueue(){
   const el = $('#queue');
   if(!mix){ el.hidden = true; return; }
   el.hidden = false;
   const idx = curIndex(), c = { known:0, familiar:0, discovery:0 };
-  mix.tracks.forEach(t => c[t.kind]++);
+  mix.tracks.forEach(t => c[kindOf(t)]++);
   let h = '<div class="mixhead"><h3>' + esc(mix.title) + '</h3><p>' + c.known + ' tuoi, ' + c.familiar + ' di artisti tuoi, ' + c.discovery + ' scoperte</p></div><ul class="tracks">';
   mix.tracks.forEach((t, i) => {
-    const prev = mix.tracks[i - 1];
+    const prev = mix.tracks[i - 1], kd = kindOf(t);
     if(t.section && (!prev || prev.section !== t.section)) h += '<li class="sec">' + esc(t.section) + '</li>';
     const cls = ['t', i === idx ? 'cur' : '', idx >= 0 && i < idx ? 'past' : '', mix.skipped.includes(t.id) ? 'skipped' : ''].join(' ');
     h += '<li class="' + cls + '" data-i="' + i + '">' + (t.art ? '<img alt="" loading="lazy" src="' + esc(t.art) + '">' : '<span></span>') +
-      '<div class="m"><b>' + esc(t.name) + '</b><span class="a">' + esc(t.artists.join(', ')) + '</span></div><span class="tag k-' + t.kind + '">' + KIND[t.kind] + '</span></li>';
+      '<div class="m"><b>' + esc(t.name) + '</b><span class="a">' + esc(t.artists.join(', ')) + '</span></div><span class="tag k-' + kd + '">' + KIND[kd] + '</span></li>';
   });
   el.innerHTML = h + '</ul>';
 }
