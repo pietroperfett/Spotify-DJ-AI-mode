@@ -119,6 +119,8 @@ dialog a{color:var(--lemon)}
 .f input,.f select{display:block;width:100%;margin-top:4px;font:400 16px var(--body);color:var(--paper);background:rgba(238,235,255,.08);border:1px solid rgba(238,235,255,.25);border-radius:12px;padding:11px 12px}
 .f select option{color:#000}
 .f input[type=range]{padding:0;accent-color:var(--pink)}
+.f textarea{display:block;width:100%;margin-top:4px;font:400 16px var(--body);color:var(--paper);background:rgba(238,235,255,.08);border:1px solid rgba(238,235,255,.25);border-radius:12px;padding:11px 12px;resize:vertical}
+.ctrl.fb{margin-top:8px}
 .chk{display:flex;gap:10px;align-items:center;margin-top:14px;font-size:15px}
 .chk input{width:20px;height:20px;accent-color:var(--pink)}
 .rowb{display:flex;gap:10px;flex-wrap:wrap;margin-top:12px}
@@ -186,6 +188,17 @@ dialog a{color:var(--lemon)}
   <label class="f">Modello<input id="fModel" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
   <label class="f" id="baseRow" hidden>Indirizzo base API<input id="fBase" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://openrouter.ai/api/v1"></label>
 
+  <h3>I tuoi gusti</h3>
+  <label class="f">Dillo con parole tue (facoltativo)
+    <textarea id="fNotes" rows="4" maxlength="500" placeholder="Es. Amo il funk anni ’70 e il cantautorato italiano. Niente reggaeton. La sera voglio cose calme."></textarea>
+  </label>
+  <p class="h" id="profStat"></p>
+
+  <h3>Last.fm (facoltativo)</h3>
+  <p class="h">Con la sola chiave API il DJ pesca artisti simili ai tuoi preferiti, reali e verificati. Se ascolti con Last.fm collegato a Spotify, aggiungi anche il nome utente: così vede tutta la tua storia e non solo gli ultimi mesi. Chiave gratuita su <a href="https://www.last.fm/api/account/create" target="_blank" rel="noopener">last.fm/api/account/create</a>.</p>
+  <label class="f">Chiave API Last.fm<input id="fLfmKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+  <label class="f">Nome utente Last.fm<input id="fLfmUser" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
+
   <h3>Il tuo DJ</h3>
   <label class="f">Quante scoperte: <b id="novOut"></b><input id="fNov" type="range" min="10" max="70" step="5"></label>
   <label class="chk"><input id="fAuto" type="checkbox"> Continua da solo quando il mix sta finendo</label>
@@ -223,9 +236,9 @@ const GROQ_DEFAULT = 'openai/gpt-oss-120b';   // Llama 3.3 70B su Groq ora è so
 const MIX_SIZE = 26;      // brani richiesti all'IA (alcuni vengono scartati se non esistono su Spotify)
 const MIX_KEEP = 20;      // brani tenuti nel mix
 
-let cfg = Object.assign({ clientId:'', provider:'groq', apiKey:'', model:'', baseUrl:'', novelty:35, autoContinue:true }, store.get('dj.cfg', {}));
+let cfg = Object.assign({ clientId:'', provider:'groq', apiKey:'', model:'', baseUrl:'', novelty:35, autoContinue:true, notes:'', lfmKey:'', lfmUser:'' }, store.get('dj.cfg', {}));
 let tok = store.get('dj.tok', null);
-let st  = Object.assign({ recent:[], history:[], fb:[] }, store.get('dj.state', {}));
+let st  = Object.assign({ recent:[], history:[], fb:[], likes:[], dislikes:[] }, store.get('dj.state', {}));
 let mix = store.get('dj.mix', null);
 let profile = null;
 let now = null;            // ultimo stato di riproduzione letto da Spotify
@@ -298,41 +311,122 @@ async function sp(method, path, body, query, tries = 0){
 }
 
 /* ============ profilo dei gusti ============ */
+const PROFILE_V = 2;
+const shuffle = a => { const b = (a || []).slice(); for(let i = b.length - 1; i > 0; i--){ const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; };
+const pick = (a, n) => shuffle(a).slice(0, n);
+const uniq = a => [...new Set(a)];
 function hydrate(p){ p.ka = new Set(p.knownArtists); p.kt = new Set(p.knownTracks); return p; }
+const lfmSig = () => (cfg.lfmKey ? 'k' : '') + '|' + (cfg.lfmUser || '');
+let lfmWarned = false;
+function lfmProblem(e){ console.error(e); if(!lfmWarned){ lfmWarned = true; toast('Last.fm non risponde: vado avanti senza'); } }
+async function lfm(method, params){
+  const u = new URL('https://ws.audioscrobbler.com/2.0/');
+  u.search = new URLSearchParams(Object.assign({ method, api_key: cfg.lfmKey, format:'json' }, params)).toString();
+  const r = await fetch(u);
+  const j = await r.json();
+  if(j.error) throw new Error(j.message || ('Last.fm ' + j.error));
+  return j;
+}
+// Artisti reali simili ai preferiti (Last.fm): servono per le scoperte, così non si inventa niente.
+const lfmSimCache = store.get('dj.lfmsim', {});
+async function similarPool(){
+  if(!cfg.lfmKey || !profile) return [];
+  const seeds = pick(uniq([...profile.artistsLong.slice(0, 30), ...(profile.lfm ? profile.lfm.artists.slice(0, 30) : [])]), 5);
+  const lists = await Promise.all(seeds.map(async a => {
+    const c = lfmSimCache[norm(a)];
+    if(c && Date.now() - c.ts < 14 * 864e5) return c.list;
+    try{
+      const j = await lfm('artist.getsimilar', { artist: a, limit: 15, autocorrect: 1 });
+      const list = (((j.similarartists || {}).artist) || []).map(x => x.name);
+      lfmSimCache[norm(a)] = { ts: Date.now(), list }; store.set('dj.lfmsim', lfmSimCache);
+      return list;
+    }catch(e){ lfmProblem(e); return []; }
+  }));
+  const out = [];
+  lists.forEach((l, i) => l.forEach(n => { if(!profile.ka.has(norm(n)) && !out.some(o => o.n === n)) out.push({ n, from: seeds[i] }); }));
+  return pick(out, 24).map(o => o.n + ' (like ' + o.from + ')');
+}
+
 async function buildProfile(force){
   const c = store.get('dj.profile', null);
-  if(!force && c && Date.now() - c.ts < 6 * 3600e3) return hydrate(c);
+  if(!force && c && c.v === PROFILE_V && c.sig === lfmSig() && Date.now() - c.ts < 12 * 3600e3) return hydrate(c);
   const q = (p, o) => sp('GET', p, null, o).catch(() => null);
-  const [aS, aM, aL, tS, tM, tL, rec, sav] = await Promise.all([
+  const b1 = await Promise.all([
     q('/me/top/artists', { time_range:'short_term', limit:50 }), q('/me/top/artists', { time_range:'medium_term', limit:50 }), q('/me/top/artists', { time_range:'long_term', limit:50 }),
     q('/me/top/tracks',  { time_range:'short_term', limit:50 }), q('/me/top/tracks',  { time_range:'medium_term', limit:50 }), q('/me/top/tracks',  { time_range:'long_term', limit:50 }),
-    q('/me/player/recently-played', { limit:50 }), q('/me/tracks', { limit:50 })
+    q('/me/player/recently-played', { limit:50 }), q('/me', null)
   ]);
+  const b2 = await Promise.all([
+    q('/me/tracks', { limit:50 }), q('/me/tracks', { limit:50, offset:50 }), q('/me/tracks', { limit:50, offset:100 }), q('/me/tracks', { limit:50, offset:150 }),
+    q('/me/following', { type:'artist', limit:50 }), q('/me/albums', { limit:50 }), q('/me/playlists', { limit:50 })
+  ]);
+  const [aS, aM, aL, tS, tM, tL, rec, me] = b1, [sv1, sv2, sv3, sv4, fol, alb, pls] = b2;
   const items = x => (x && x.items) || [];
-  if(![aS, aM, aL, tS, tM, tL, rec, sav].some(x => items(x).length)) throw new Error('Non riesco a leggere i tuoi ascolti da Spotify');
-  const uniq = a => [...new Set(a)];
-  const names = x => items(x).map(a => a.name);
+  if(![aS, aM, aL, tS, tM, tL, rec, sv1].some(x => items(x).length)) throw new Error('Non riesco a leggere i tuoi ascolti da Spotify');
+  const okT = t => t && t.name && t.artists && t.artists.length && t.type !== 'episode';
   const fmt = t => t.artists[0].name + ' - ' + cleanTitle(t.name);
+
+  // playlist create da te: nomi e un assaggio di brani
+  const total = p => ((p.items && p.items.total) != null ? p.items.total : (p.tracks && p.tracks.total)) || 0;
+  const mine = items(pls).filter(p => p && me && p.owner && p.owner.id === me.id && total(p) >= 8).slice(0, 6);
+  const plRes = await Promise.all(mine.map(p => q('/playlists/' + p.id + '/items', { limit:50 })));
+  const playlists = mine.map((p, i) => ({ name: p.name, tracks: items(plRes[i]).map(x => x && (x.item || x.track)).filter(okT).map(fmt) }));
+
+  // Last.fm: storia completa, se hai messo il tuo utente
+  let lf = null;
+  if(cfg.lfmKey && cfg.lfmUser){
+    try{
+      const [a, t, l] = await Promise.all([
+        lfm('user.gettopartists', { user: cfg.lfmUser, period:'overall', limit:60 }),
+        lfm('user.gettoptracks', { user: cfg.lfmUser, period:'overall', limit:60 }),
+        lfm('user.getlovedtracks', { user: cfg.lfmUser, limit:50 })
+      ]);
+      const tr = arr => (arr || []).filter(x => x && x.artist).map(x => ({ a: x.artist.name, n: x.name }));
+      lf = { artists: (((a.topartists || {}).artist) || []).map(x => x.name), tracks: tr((t.toptracks || {}).track), loved: tr((l.lovedtracks || {}).track) };
+    }catch(e){ lfmProblem(e); }
+  }
+
+  const topT = [...items(tL), ...items(tM), ...items(tS)].filter(okT);
+  const savT = [sv1, sv2, sv3, sv4].flatMap(x => items(x).map(i => i && i.track)).filter(okT);
+  const recT = items(rec).map(i => i && i.track).filter(okT);
+  const plT = playlists.flatMap(p => p.tracks);
+  const allT = [...topT, ...savT, ...recT];
+  const followed = ((fol && fol.artists) || {}).items || [];
+
   const gc = {};
   [[aS, 1.5], [aM, 1], [aL, 1]].forEach(([x, w]) => items(x).forEach(a => (a.genres || []).forEach(g => gc[g] = (gc[g] || 0) + w)));
-  const allT = [...items(tL), ...items(tM), ...items(tS)].filter(t => t && t.artists && t.artists.length);
-  const recT = items(rec).map(i => i.track).filter(t => t && t.artists && t.artists.length);
-  const savT = items(sav).map(i => i.track).filter(t => t && t.artists && t.artists.length);
+  followed.forEach(a => (a.genres || []).forEach(g => gc[g] = (gc[g] || 0) + 0.5));
   const ac = {};
-  allT.forEach(t => { const k = (t.album && t.album.name || '?') + ' (' + t.artists[0].name + ')'; ac[k] = (ac[k] || 0) + 1; });
+  topT.forEach(t => { const k = (t.album && t.album.name || '?') + ' (' + t.artists[0].name + ')'; ac[k] = (ac[k] || 0) + 1; });
+  const savedAlb = items(alb).map(i => i && i.album).filter(a => a && a.name && a.artists && a.artists.length).map(a => a.name + ' (' + a.artists[0].name + ')');
+
   const ka = new Set(), kt = new Set();
-  [...allT, ...recT, ...savT].forEach(t => { t.artists.forEach(a => ka.add(norm(a.name))); kt.add(tkey(t.artists[0].name, t.name)); });
+  allT.forEach(t => { t.artists.forEach(a => ka.add(norm(a.name))); kt.add(tkey(t.artists[0].name, t.name)); });
   [aS, aM, aL].forEach(x => items(x).forEach(a => ka.add(norm(a.name))));
-  const p = { ts: Date.now(),
+  followed.forEach(a => ka.add(norm(a.name)));
+  playlists.forEach(p => p.tracks.forEach(s => { const i = s.indexOf(' - '); if(i > 0){ ka.add(norm(s.slice(0, i))); kt.add(tkey(s.slice(0, i), s.slice(i + 3))); } }));
+  if(lf){ lf.artists.forEach(a => ka.add(norm(a))); [...lf.tracks, ...lf.loved].forEach(t => { ka.add(norm(t.a)); kt.add(tkey(t.a, t.n)); }); }
+
+  const names = x => items(x).map(a => a.name);
+  const artistsLong = uniq([...names(aL), ...names(aM)]).slice(0, 60);
+  const artistsNow = names(aS).slice(0, 30);
+  const p = { v: PROFILE_V, sig: lfmSig(), ts: Date.now(),
     genres: Object.entries(gc).sort((a, b) => b[1] - a[1]).slice(0, 14).map(e => e[0]),
-    artistsAll: uniq([...names(aL), ...names(aM)]).slice(0, 35),
-    artistsNow: names(aS).slice(0, 20),
-    albums: Object.entries(ac).sort((a, b) => b[1] - a[1]).slice(0, 8).map(e => e[0]),
-    tracks: uniq(allT.map(fmt)).slice(0, 28),
-    recent: uniq(recT.map(fmt)).slice(0, 12),
+    artistsLong, artistsNow,
+    artistsMore: uniq([...followed.map(a => a.name), ...allT.map(t => t.artists[0].name)]).filter(n => !artistsLong.includes(n) && !artistsNow.includes(n)).slice(0, 120),
+    albums: uniq([...Object.entries(ac).sort((a, b) => b[1] - a[1]).slice(0, 20).map(e => e[0]), ...savedAlb]).slice(0, 50),
+    tracksPool: uniq([...topT.map(fmt), ...savT.map(fmt), ...plT]).slice(0, 600),
+    recent: uniq(recT.map(fmt)).slice(0, 20),
+    playlists: playlists.map(p => ({ name: p.name, tracks: p.tracks.slice(0, 6) })),
+    lfm: lf ? { artists: lf.artists, tracks: lf.tracks.map(t => t.a + ' - ' + t.n), loved: lf.loved.map(t => t.a + ' - ' + t.n) } : null,
     knownArtists: [...ka], knownTracks: [...kt] };
   store.set('dj.profile', p);
   return hydrate(p);
+}
+function profStat(){
+  const el = $('#profStat'); if(!el) return;
+  const p = store.get('dj.profile', null);
+  el.textContent = p ? 'Il DJ conosce ' + p.knownArtists.length + ' artisti e ' + p.knownTracks.length + ' brani tuoi, ' + p.playlists.length + ' tue playlist' + (p.lfm ? ' e la tua storia su Last.fm' : '') + '.' : 'Il DJ leggerà i tuoi gusti al primo mix.';
 }
 
 /* ============ il cervello: l’IA sceglie i brani ============ */
@@ -345,11 +439,15 @@ const SYSTEM = [
   '- Write "set_title", "intro" and "note" in Italian.'
 ].join('\n');
 
-function buildPrompt(reason, hint, extraAvoid){
+const LENSES = ['cantautori italiani anni ’70 e ’80','tropicália e MPB brasiliana','trip-hop e downtempo anni ’90','ethio-jazz e funk africano','city pop giapponese','nuovo jazz britannico','krautrock e motorik','synth-pop francese','chitarre del Sahel e dell’Africa occidentale','boogaloo e salsa latina','dream pop e shoegaze','deep funk e soul classico','ottoni balcanici','dub e roots reggae','italo disco e balearic','elettronica ambient','post-punk e new wave','psichedelia anni ’60','afrobeat','bossa nova e samba-jazz','folk americano e country alternativo','hip hop boom bap','R&B alternativo','library music e colonne sonore italiane','rock progressivo italiano','cumbia psichedelica','house di Chicago e Detroit techno','indie rock anni 2000','musica da film di Morricone e dintorni','electro-funk e boogie'];
+function buildPrompt(reason, hint, extraAvoid, sim){
   const p = profile, t = Date.now();
   const fb = st.fb.filter(f => t - f.ts < 6 * 3600e3);
   const skips = fb.filter(f => f.s === 'skip').slice(-10).map(f => f.artist + ' - ' + f.title + ' [' + f.kind + ']');
   const fulls = fb.filter(f => f.s === 'full').slice(-8).map(f => f.artist + ' - ' + f.title);
+  const sk = {}, fu = {};
+  st.fb.forEach(f => { const o = f.s === 'skip' ? sk : fu; o[f.artist] = (o[f.artist] || 0) + 1; });
+  const oftenSkipped = Object.keys(sk).filter(a => sk[a] >= 2 && !fu[a]).slice(0, 12);
   const prev = st.history.slice(-5).map(h => h.vibe).filter(Boolean);
   const avoid = st.recent.slice(-40).map(r => r.n).concat(extraAvoid || []);
   const disc = Math.round(MIX_SIZE * cfg.novelty / 100);
@@ -363,19 +461,28 @@ function buildPrompt(reason, hint, extraAvoid){
   }[reason] || '';
   const d = new Date();
   const when = d.toLocaleDateString('it-IT', { weekday:'long' }) + ' ' + d.toLocaleTimeString('it-IT', { hour:'2-digit', minute:'2-digit' });
+  const lf = p.lfm;
+  const core = uniq([...p.artistsLong.slice(0, 18), ...(lf ? lf.artists.slice(0, 12) : [])]);
   return [
     'LISTENER TASTE',
+    cfg.notes ? 'In their own words (very important, follow it): ' + cfg.notes : '',
     'Top genres: ' + p.genres.join(', '),
-    'Long-time favourite artists: ' + p.artistsAll.join(', '),
-    'Artists on repeat lately: ' + p.artistsNow.join(', '),
-    'Favourite albums: ' + p.albums.join('; '),
-    'Tracks they love: ' + p.tracks.join('; '),
-    'Played recently: ' + p.recent.join('; '),
+    'Core favourite artists: ' + core.join(', '),
+    'Artists on repeat lately: ' + pick(p.artistsNow, 15).join(', '),
+    'Other artists they follow or save: ' + pick(p.artistsMore, 15).join(', '),
+    p.playlists.length ? 'Playlists they made: ' + p.playlists.map(x => x.name + (x.tracks.length ? ' (e.g. ' + pick(x.tracks, 2).join(' / ') + ')' : '')).join('; ') : '',
+    'Favourite albums: ' + pick(p.albums, 8).join('; '),
+    'Tracks they love (sample): ' + pick(p.tracksPool, 26).join('; '),
+    lf && lf.loved.length ? 'Loved on Last.fm (sample): ' + pick(lf.loved, 8).join('; ') : '',
+    'Played recently: ' + p.recent.slice(0, 12).join('; '),
+    st.likes.length ? 'They explicitly liked (give more like these): ' + st.likes.slice(-12).map(l => l.n).join('; ') : '',
+    st.dislikes.length ? 'They rejected (never again, avoid this kind of thing): ' + st.dislikes.slice(-15).map(l => l.n).join('; ') : '',
+    oftenSkipped.length ? 'Artists they tend to skip: ' + oftenSkipped.join(', ') : '',
     '',
     'SESSION',
     'Local time: ' + when,
     why,
-    hint ? 'Listener request (follow it): ' + hint : '',
+    hint ? 'Listener request for this set (follow it): ' + hint : '',
     prev.length ? 'Styles of the previous sets (do not repeat them): ' + prev.join(' | ') : '',
     skips.length ? 'Skipped within seconds (move away from this): ' + skips.join('; ') : '',
     fulls.length ? 'Listened to fully (they liked these): ' + fulls.join('; ') : '',
@@ -386,7 +493,8 @@ function buildPrompt(reason, hint, extraAvoid){
     'Mix:',
     '- ' + known + ' tracks "known": songs from the listener\'s own favourites listed above (exact artist and title).',
     '- ' + fam + ' tracks "familiar_artist": a song they have probably NOT heard yet, by an artist from their favourites (deep cut, album track, other era or a recent release).',
-    '- ' + disc + ' tracks "discovery": artists that do NOT appear anywhere above. They should sit next to the listener\'s taste but feel fresh. Include 2 wildcards: unusual, surprising or from another country or era, still plausible for this person.',
+    '- ' + disc + ' tracks "discovery": artists that do NOT appear anywhere above. They should sit next to the listener\'s taste but feel fresh.' + (sim && sim.length ? ' Pick most of them from this list of real artists similar to their favourites (the listener probably does not know them yet; choose their best-known or most fitting song): ' + sim.join(', ') + '. You may add a few others.' : ''),
+    'Include 2 wildcards among the discoveries: unusual, surprising, from another country or era, still plausible for this person. Ideas for the wildcards, only if they fit this listener (otherwise ignore): ' + pick(LENSES, 2).join('; ') + '.',
     'Open with a "known" track that hooks them. Max 2 tracks per artist. Never use anything from the AVOID list.',
     '',
     'Return exactly this JSON shape:',
@@ -440,8 +548,8 @@ async function callLLM(system, user){
   return msg.content || '';
 }
 
-async function askDJ(reason, hint, extraAvoid){
-  const prompt = buildPrompt(reason, hint, extraAvoid);
+async function askDJ(reason, hint, extraAvoid, sim){
+  const prompt = buildPrompt(reason, hint, extraAvoid, sim);
   for(let i = 0; i < 2; i++){
     try{
       const d = parseJSON(await callLLM(SYSTEM, prompt));
@@ -492,7 +600,7 @@ async function resolveTrack(artist, title){
   }
   return null;
 }
-async function resolveAll(list, taken){
+async function resolveAll(list, taken, block, bad){
   const out = []; let i = 0;
   async function worker(){
     while(i < list.length){
@@ -506,17 +614,17 @@ async function resolveAll(list, taken){
   }
   await Promise.all(Array.from({ length: 4 }, worker));
   out.sort((a, b) => a._i - b._i);
-  const seen = new Set(taken.map(t => t.k)), per = {};
+  const seen = new Set([...taken.map(t => t.k), ...(block || [])]), per = {};
   taken.forEach(t => { const a = norm(t.artists[0]); per[a] = (per[a] || 0) + 1; });
   return out.filter(t => {
     t.k = tkey(t.artists[0], t.name);
     const a = norm(t.artists[0]);
-    if(seen.has(t.k) || (per[a] || 0) >= 2) return false;
+    if(seen.has(t.k) || (per[a] || 0) >= 2 || (bad && bad.has(a))) return false;
     seen.add(t.k); per[a] = (per[a] || 0) + 1; return true;
   });
 }
 function classify(t){
-  if(profile.kt.has(t.k)) return 'known';
+  if(profile.kt.has(t.k) || st.likes.some(l => l.k === t.k)) return 'known';
   return t.artists.some(a => profile.ka.has(norm(a))) ? 'familiar' : 'discovery';
 }
 
@@ -549,17 +657,21 @@ async function makeMix(reason, opts){
   if(busy) return; busy = true; setBusy(true); banner('');
   try{
     status('Ascolto i tuoi gusti…');
-    profile = await buildProfile(false);
+    profile = await buildProfile(false); profStat();
     const hint = $('#hint').value.trim();
     const taken = [];
     let meta = null;
-    const used = new Set(st.recent.map(r => r.k));
+    const block = new Set([...st.recent.map(r => r.k), ...st.dislikes.map(d => d.k)]);
+    const dc = {}; st.dislikes.forEach(d => { dc[d.a] = (dc[d.a] || 0) + 1; });
+    const bad = new Set(Object.keys(dc).filter(a => dc[a] >= 2));
+    if(cfg.lfmKey) status('Cerco artisti simili ai tuoi…');
+    const sim = await similarPool().catch(() => []);
     for(let attempt = 0; attempt < 2 && taken.length < 16; attempt++){
       status(attempt ? 'Ancora un giro tra gli scaffali…' : 'Il DJ sceglie i dischi…');
-      const d = await askDJ(reason, hint, taken.map(t => t.artists[0] + ' - ' + cleanTitle(t.name)));
+      const d = await askDJ(reason, hint, taken.map(t => t.artists[0] + ' - ' + cleanTitle(t.name)), sim);
       meta = meta || d;
       status('Cerco i brani su Spotify…');
-      const got = await resolveAll(d.tracks, [...taken, ...[...used].map(k => ({ k, artists:['?'] }))]);
+      const got = await resolveAll(d.tracks, taken, block, bad);
       taken.push(...got);
     }
     if(taken.length < 6) throw new Error('Il DJ ha sbagliato troppi titoli. Riprova.');
@@ -672,6 +784,18 @@ async function skipNext(){
     setTimeout(tick, 700);
   }catch(e){ handleError(e); }
 }
+function likeTrack(t){
+  st.likes.push({ k: t.k, n: t.artists[0] + ' - ' + cleanTitle(t.name), a: norm(t.artists[0]) }); st.likes = st.likes.slice(-120); saveSt();
+  toast('Segnato: ne arriveranno altri così');
+}
+function dislikeTrack(t){
+  st.dislikes.push({ k: t.k, n: t.artists[0] + ' - ' + cleanTitle(t.name), a: norm(t.artists[0]) }); st.dislikes = st.dislikes.slice(-120);
+  if(mix && !mix.skipped.includes(t.id)){
+    mix.skipped.push(t.id); saveMix();
+    st.fb.push({ s:'skip', artist: t.artists[0], title: cleanTitle(t.name), kind: t.kind, ts: Date.now() }); st.fb = st.fb.slice(-60);
+  }
+  saveSt(); renderQueue(); toast('Non te lo riproporrò'); skipNext();
+}
 async function playFrom(i){
   if(!mix || busy) return;
   try{ last = null; await startPlayback(mix.tracks.slice(i).map(t => t.uri)); setTimeout(tick, 1200); }
@@ -747,8 +871,10 @@ function renderNow(){
       '<div><b>' + esc(it.name) + '</b><span class="ar">' + esc(it.artists.join(', ')) + '</span>' +
       (inMix ? '<div><span class="tag k-' + inMix.kind + '">' + KIND[inMix.kind] + '</span></div>' + (inMix.why && inMix.kind !== 'known' ? '<div class="why">' + esc(inMix.why) + '</div>' : '') : '') + '</div></div>' +
       '<div class="bar"><i id="barI"></i></div><div class="tm"><span id="tmA">0:00</span><span id="tmB">0:00</span></div>' +
-      '<div class="ctrl"><button class="btn ghost" id="cPlay">' + (now && now.playing ? 'Pausa' : 'Riprendi') + '</button><button class="btn" id="cNext">Salta</button></div>';
+      '<div class="ctrl"><button class="btn ghost" id="cPlay">' + (now && now.playing ? 'Pausa' : 'Riprendi') + '</button><button class="btn" id="cNext">Salta</button></div>' +
+      (inMix ? '<div class="ctrl fb"><button class="btn ghost small" id="cLike">Mi piace</button><button class="btn ghost small" id="cNo">Non per me</button></div>' : '');
     $('#cPlay').onclick = togglePlay; $('#cNext').onclick = skipNext;
+    if(inMix){ $('#cLike').onclick = () => { likeTrack(inMix); $('#cLike').textContent = 'Segnato'; $('#cLike').disabled = true; }; $('#cNo').onclick = () => dislikeTrack(inMix); }
   }
   tickBar();
 }
@@ -789,24 +915,26 @@ function openSettings(){
   if($('#settings').open) return;
   $('#fRedirect').value = REDIRECT; $('#fClient').value = cfg.clientId; $('#fProv').value = cfg.provider; $('#fKey').value = cfg.apiKey;
   $('#fModel').value = cfg.model; $('#fBase').value = cfg.baseUrl; $('#fNov').value = cfg.novelty; $('#novOut').textContent = cfg.novelty + '%'; $('#fAuto').checked = cfg.autoContinue;
+  $('#fNotes').value = cfg.notes; $('#fLfmKey').value = cfg.lfmKey; $('#fLfmUser').value = cfg.lfmUser; profStat();
   syncProv(); $('#settings').showModal();
 }
 function readSettings(){
   cfg.clientId = $('#fClient').value.trim(); cfg.provider = $('#fProv').value; cfg.apiKey = $('#fKey').value.trim();
   cfg.model = $('#fModel').value.trim(); cfg.baseUrl = $('#fBase').value.trim(); cfg.novelty = +$('#fNov').value; cfg.autoContinue = $('#fAuto').checked;
+  cfg.notes = $('#fNotes').value.trim().slice(0, 500); cfg.lfmKey = $('#fLfmKey').value.trim(); cfg.lfmUser = $('#fLfmUser').value.trim(); lfmWarned = false;
   $('#novOut').textContent = cfg.novelty + '%'; saveCfg(); renderSetup(); renderPlatter();
 }
 function wire(){
   $('#openSettings').onclick = openSettings;
   $('#closeSettings').onclick = () => { readSettings(); $('#settings').close(); };
   $('#settings').addEventListener('close', () => { readSettings(); });
-  ['fClient','fKey','fModel','fBase','fNov','fAuto'].forEach(id => $('#' + id).addEventListener('input', readSettings));
+  ['fClient','fKey','fModel','fBase','fNov','fAuto','fNotes','fLfmKey','fLfmUser'].forEach(id => $('#' + id).addEventListener('input', readSettings));
   $('#fProv').addEventListener('change', () => { syncProv(); readSettings(); });
   $('#copyRedirect').onclick = async () => { try{ await navigator.clipboard.writeText(REDIRECT); toast('Indirizzo copiato'); }catch{ $('#fRedirect').select(); toast('Selezionato: copialo a mano'); } };
   $('#btnLogin').onclick = () => { readSettings(); login(); };
   $('#btnLogout').onclick = () => { tok = null; store.del('dj.tok'); now = null; last = null; render(); toast('Spotify scollegato'); };
-  $('#btnProfile').onclick = async () => { try{ toast('Rileggo i tuoi gusti…'); profile = await buildProfile(true); toast('Gusti aggiornati'); }catch(e){ toast(e.message); } };
-  $('#btnReset').onclick = () => { st = { recent:[], history:[], fb:[] }; saveSt(); mix = null; store.del('dj.mix'); store.del('dj.res'); for(const k of Object.keys(resCache)) delete resCache[k]; render(); toast('Cronologia azzerata'); };
+  $('#btnProfile').onclick = async () => { try{ toast('Rileggo i tuoi gusti…'); profile = await buildProfile(true); profStat(); toast('Gusti aggiornati'); }catch(e){ toast(e.message); } };
+  $('#btnReset').onclick = () => { st = { recent:[], history:[], fb:[], likes:[], dislikes:[] }; saveSt(); mix = null; store.del('dj.mix'); store.del('dj.res'); for(const k of Object.keys(resCache)) delete resCache[k]; render(); toast('Cronologia azzerata'); };
   $('#platter').onclick = () => { if(!ready()){ openSettings(); return; } makeMix(mix ? 'again' : 'first'); };
   $('#queue').addEventListener('click', e => { const li = e.target.closest('li.t'); if(li) playFrom(+li.dataset.i); });
   document.addEventListener('visibilitychange', async () => { if(!document.hidden){ await tick(); await reconcile(); } });
