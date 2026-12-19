@@ -174,6 +174,14 @@ dialog a{color:var(--lemon)}
     <button class="btn small" id="btnLogin">Collega Spotify</button>
     <button class="btn ghost small" id="btnLogout">Scollega</button>
   </div>
+  <label class="f">Riproduzione su
+    <select id="fDevice">
+      <option value="">Automatico (dispositivo attivo)</option>
+      <option value="smartphone">iPhone / smartphone</option>
+    </select>
+  </label>
+  <div class="rowb"><button class="btn ghost small" id="btnDevices">Aggiorna dispositivi</button></div>
+  <p class="h" id="devHelp"></p>
 
   <h3>IA gratuita</h3>
   <label class="f">Servizio
@@ -240,7 +248,7 @@ const GROQ_DEFAULT = 'openai/gpt-oss-120b';   // Llama 3.3 70B su Groq ora è so
 const MIX_SIZE = 22;      // brani richiesti all'IA (alcuni vengono scartati se non esistono su Spotify)
 const MIX_KEEP = 16;      // brani tenuti nel mix
 
-let cfg = Object.assign({ clientId:'', provider:'groq', apiKey:'', model:'', baseUrl:'', novelty:35, autoContinue:true, notes:'', lbUser:'' }, store.get('dj.cfg', {}));
+let cfg = Object.assign({ clientId:'', provider:'groq', apiKey:'', model:'', baseUrl:'', novelty:35, autoContinue:true, notes:'', lbUser:'', device:'', deviceName:'', deviceType:'' }, store.get('dj.cfg', {}));
 let tok = store.get('dj.tok', null);
 let st  = Object.assign({ recent:[], history:[], fb:[], likes:[], dislikes:[] }, store.get('dj.state', {}));
 let mix = store.get('dj.mix', null);
@@ -248,6 +256,7 @@ let profile = null;
 let now = null;            // ultimo stato di riproduzione letto da Spotify
 let last = null;           // per riconoscere i cambi brano
 let busy = false, ticking = false, skipStreak = 0;
+let nextContinueAt = 0, unknownNoticed = false;
 const saveCfg = () => store.set('dj.cfg', cfg);
 const saveSt  = () => store.set('dj.state', st);
 const saveMix = () => store.set('dj.mix', mix);
@@ -762,6 +771,12 @@ function fromProfile(artist, title){
   if(!profile || !profile.uri) return null;
   return profile.uri.get(tkey(artist, title)) || null;
 }
+let searchChain = Promise.resolve();
+function searchLock(fn){
+  const p = searchChain.then(fn, fn);
+  searchChain = p.catch(() => {});
+  return p;
+}
 async function resolveTrack(artist, title){
   const key = tkey(artist, title);
   const local = fromProfile(artist, title);          // 0 richieste Spotify
@@ -769,25 +784,29 @@ async function resolveTrack(artist, title){
   if(resCache[key]) return resCache[key];
   const miss = resMiss[key];
   if(miss && Date.now() - miss < 30 * 864e5) return null;   // già cercato e non trovato
-  if(quotaBlocked('search')) return null;            // ricerche in pausa: niente chiamate inutili
-  if(!takeSearch()) return null;                      // budget finito: niente ricerca
-  const clean = s => String(s).replace(/["']/g, ' ').trim();
-  const q = 'track:"' + clean(cleanTitle(title)) + '" artist:"' + clean(artist) + '"';
-  const r = await sp('GET', '/search', null, { q, type:'track', limit:5 });
-  const list = (r && r.tracks && r.tracks.items || []).filter(Boolean);
-  let best = null, bs = 0;
-  for(const c of list){ const s = scoreCand(c, artist, title); if(s > bs){ bs = s; best = c; } }
-  if(best){
-    const t = toTrack(best);
-    if(Object.keys(resCache).length > 900) for(const k of Object.keys(resCache).slice(0, 300)) delete resCache[k];
-    resCache[key] = t; store.set('dj.res', resCache);
-    if(resMiss[key]){ delete resMiss[key]; store.set('dj.resmiss', resMiss); }
-    return t;
-  }
-  resMiss[key] = Date.now();
-  if(Object.keys(resMiss).length > 900) for(const k of Object.keys(resMiss).slice(0, 300)) delete resMiss[k];
-  store.set('dj.resmiss', resMiss);
-  return null;
+  // Una ricerca /search alla volta: se Spotify risponde QUOTA_EXCEEDED, le altre si fermano senza chiamare l'API.
+  return searchLock(async () => {
+    if(resCache[key]) return resCache[key];
+    if(quotaBlocked('search')) return null;            // ricerche in pausa: niente chiamate inutili
+    if(!takeSearch()) return null;                      // budget finito: niente ricerca
+    const clean = s => String(s).replace(/["']/g, ' ').trim();
+    const q = 'track:"' + clean(cleanTitle(title)) + '" artist:"' + clean(artist) + '"';
+    const r = await sp('GET', '/search', null, { q, type:'track', limit:5 });
+    const list = (r && r.tracks && r.tracks.items || []).filter(Boolean);
+    let best = null, bs = 0;
+    for(const c of list){ const s = scoreCand(c, artist, title); if(s > bs){ bs = s; best = c; } }
+    if(best){
+      const t = toTrack(best);
+      if(Object.keys(resCache).length > 900) for(const k of Object.keys(resCache).slice(0, 300)) delete resCache[k];
+      resCache[key] = t; store.set('dj.res', resCache);
+      if(resMiss[key]){ delete resMiss[key]; store.set('dj.resmiss', resMiss); }
+      return t;
+    }
+    resMiss[key] = Date.now();
+    if(Object.keys(resMiss).length > 900) for(const k of Object.keys(resMiss).slice(0, 300)) delete resMiss[k];
+    store.set('dj.resmiss', resMiss);
+    return null;
+  });
 }
 let lastResolveErr = null;
 async function resolveAll(list, taken, block, bad, need){
@@ -804,6 +823,7 @@ async function resolveAll(list, taken, block, bad, need){
         lastResolveErr = e.message;
       }
       if(r) out.push(Object.assign({}, r, { _i: idx, why: it.note || '' }));
+      else if(quotaBlocked('search')) break;
     }
   }
   await Promise.all(Array.from({ length: 2 }, worker));
@@ -843,24 +863,53 @@ function fillFromPool(taken, need){
 
 /* ============ riproduzione ============ */
 let devCache = null;
+function noDeviceErr(){
+  const m = cfg.device
+    ? 'Non riesco ad attivare ' + (cfg.deviceName || 'il dispositivo scelto') + '. Apri l’app Spotify lì (e tienila aperta), avvia un brano per un secondo e riprova.'
+    : 'Nessun dispositivo Spotify attivo. Apri l’app Spotify sull’iPhone, avvia un brano per qualche secondo, poi riprova.';
+  return Object.assign(new Error(m), { code:'NO_DEVICE', status:404 });
+}
 async function pickDevice(force){
   if(!force && devCache && Date.now() - devCache.ts < 5 * 60e3) return devCache.dev;
   const r = await sp('GET', '/me/player/devices');
-  const d = ((r && r.devices) || []).filter(x => !x.is_restricted);
-  const dev = d.find(x => x.is_active) || d.find(x => x.type === 'Smartphone') || d[0];
-  if(!dev) throw Object.assign(new Error('Nessun dispositivo Spotify'), { code:'NO_DEVICE' });
+  const d = ((r && r.devices) || []).filter(x => x && x.id && !x.is_restricted);
+  let dev = null;
+  if(cfg.device){
+    // Dispositivo scelto a mano: lo cerco per tipo (smartphone), id o nome.
+    if(cfg.device === 'smartphone') dev = d.find(x => /smartphone/i.test(x.type || ''));
+    else dev = d.find(x => x.id === cfg.device) || d.find(x => cfg.deviceName && x.name === cfg.deviceName && (!cfg.deviceType || x.type === cfg.deviceType));
+    if(!dev) throw noDeviceErr();
+  }else{
+    dev = d.find(x => x.is_active) || d.find(x => /smartphone/i.test(x.type || '')) || d[0];
+    if(!dev) throw noDeviceErr();
+  }
   devCache = { dev, ts: Date.now() };
   return dev;
 }
 async function startPlayback(uris){
   let dev = await pickDevice();
-  try{ await sp('PUT', '/me/player/play', { uris }, { device_id: dev.id }); }
-  catch(e){
-    if(e.status !== 404) throw e;
-    devCache = null; dev = await pickDevice(true);      // il dispositivo può essere cambiato: lo cerco di nuovo
-    await sp('PUT', '/me/player', { device_ids:[dev.id], play:false });
-    await sleep(700);
-    await sp('PUT', '/me/player/play', { uris }, { device_id: dev.id });
+  const explicit = !!cfg.device;
+  const playOn = id => sp('PUT', '/me/player/play', { uris }, id ? { device_id: id } : null);
+  try{
+    if(dev.is_active && !explicit){
+      // Dispositivo attivo: niente device_id (comportamento consigliato da Spotify, evita 404 inutili).
+      await playOn(null);
+    }else{
+      // Dispositivo scelto ma non attivo (es. iPhone mentre suona l'Echo Dot): provo a spostare la riproduzione.
+      try{ await playOn(dev.id); }
+      catch(e){
+        if(e.status !== 404) throw e;
+        devCache = null; dev = await pickDevice(true);      // il dispositivo può essere cambiato: lo cerco di nuovo
+        devCache = null;
+        await sp('PUT', '/me/player', { device_ids:[dev.id], play:false });
+        await sleep(700);
+        await sp('PUT', '/me/player/play', { uris });
+      }
+    }
+  }catch(e){
+    if(e.code === 'NO_DEVICE' || e.code === 'QUOTA' || e.code === 'NOAUTH' || e.status === 401 || e.status === 403) throw e;
+    if(e.status === 404) throw noDeviceErr();
+    throw e;
   }
   sp('PUT', '/me/player/shuffle', null, { state:'false', device_id: dev.id }).catch(() => {});
 }
@@ -868,9 +917,12 @@ async function startPlayback(uris){
 /* ============ creazione del mix ============ */
 async function makeMix(reason, opts){
   const append = !!(opts && opts.append);
+  if(append && Date.now() < nextContinueAt) return;
   if(busy) return; busy = true; setBusy(true); banner('');
+  let prefetch = false;
   try{
     if(quotaBlocked('general')) throw Object.assign(new Error(quotaMsg('general')), { status:429, code:'QUOTA', scope:'general' });
+    await pickDevice();          // se non c'è un dispositivo Spotify attivo lo dico subito, senza sprecare IA e ricerche
     mixSearchLeft = SEARCH_PER_MIX;
     log('mix: ' + reason + ' (ricerche max ' + mixSearchLeft + ', oggi ' + searchDay().n + '/' + SEARCH_PER_DAY + ')');
     status('Ascolto i tuoi gusti…');
@@ -920,21 +972,38 @@ async function makeMix(reason, opts){
     st.recent = st.recent.slice(-300); saveSt();
 
     if(append && mix){
-      status('Preparo il prossimo set…');
+      // Mette in coda il prossimo set, nell'ordine esatto della lista.
+      status('Preparo il prossimo set in coda…');
+      let queued = 0;
+      try{
+        for(const t of tracks){ await sp('POST', '/me/player/queue', null, { uri: t.uri }); queued++; await sleep(100); }
+      }catch(e){
+        if(queued){ const part = tracks.slice(0, queued); part.forEach(t => t.section = title); mix.tracks.push(...part); saveMix(); }
+        throw e;
+      }
       tracks.forEach(t => t.section = title);
-      for(const t of tracks){ await sp('POST', '/me/player/queue', null, { uri: t.uri }); await sleep(120); }
-      mix.tracks.push(...tracks); mix.continued = false; saveMix();
+      mix.tracks.push(...tracks); saveMix();
+      nextContinueAt = 0;
       toast('In coda: ' + title);
     }else{
       status('Parte il set…');
       await startPlayback(tracks.map(t => t.uri));
-      mix = { id: Date.now(), title, intro: String(meta.intro || ''), vibe: String(meta.vibe || ''), startedAt: Date.now(), tracks, skipped:[], full:[], continued:false };
-      saveMix(); last = null; skipStreak = 0; now = null;
+      mix = { id: Date.now(), title, intro: String(meta.intro || ''), vibe: String(meta.vibe || ''), startedAt: Date.now(), tracks, skipped:[], full:[] };
+      saveMix(); last = null; skipStreak = 0; now = null; unknownNoticed = false; nextContinueAt = 0;
       setTimeout(tick, 1500);
+      prefetch = true;
     }
     status('');
-  }catch(e){ if(append && mix) mix.continued = false; handleError(e); }
-  finally{ busy = false; setBusy(false); render(); }
+  }catch(e){
+    status('');
+    if(append && mix){
+      // Precaricamento fallito: niente banner invadente, riprovo tra un minuto.
+      nextContinueAt = Date.now() + 60000;
+      log('prossimo set non pronto: ' + (e && e.message));
+      toast('Non riesco a preparare il prossimo set: riprovo tra poco');
+    }else handleError(e);
+  }
+  finally{ busy = false; setBusy(false); render(); if(prefetch) queueNextSet(); }
 }
 
 /* ============ polling, salti, riconciliazione ============ */
@@ -960,6 +1029,18 @@ async function tick(){
     last = { id: item.id, item: { id: item.id, name: item.name, artists: item.artists, linkedId: item.linkedId }, progress: now.progress, duration: now.duration };
     if(prevId !== item.id) renderQueue();
     renderNow(); renderConn(); renderPlatter();
+    if(mix && now.playing && !busy){
+      const ci = curIndex();
+      if(ci < 0){
+        if(!unknownNoticed){
+          unknownNoticed = true;
+          banner('<p>Questo brano non è nel set del DJ. Vuoi che riprenda il DJ con il prossimo set?</p><div class="row"><button class="btn small" id="bResumeDJ">Riprendi il DJ</button><button class="btn ghost small" id="bDismissDJ">Lascia stare</button></div>');
+          const rb = $('#bResumeDJ'), db = $('#bDismissDJ');
+          if(rb) rb.onclick = resumeDJ;
+          if(db) db.onclick = () => banner('');
+        }
+      }else if(unknownNoticed){ unknownNoticed = false; if($('#bResumeDJ')) banner(''); }
+    }
     maybeContinue();
   }catch(e){ if(e.code === 'NOAUTH') render(); else if(e.code === 'QUOTA' && e.scope === 'general'){ renderConn(); } }
   finally{ ticking = false; }
@@ -983,9 +1064,28 @@ function markFull(tr){
   mix.full.push(tr.id); saveMix(); skipStreak = 0;
   st.fb.push({ s:'full', artist: tr.artists[0], title: cleanTitle(tr.name), kind: tr.kind, ts: Date.now() }); st.fb = st.fb.slice(-60); saveSt();
 }
+function queueNextSet(){
+  if(!cfg.autoContinue || !mix || busy) return;
+  if(Date.now() < nextContinueAt) return;
+  makeMix('continue', { append:true });
+}
+// Precarico il prossimo set appena parte l'ultimo set in coda (o subito dopo il primo avvio):
+// così quando il set finisce i brani sono già in coda e partono nell'ordine giusto,
+// anche se nel frattempo l'app è in background o lo schermo è bloccato.
 function maybeContinue(){
-  if(!cfg.autoContinue || !mix || busy || mix.continued || document.hidden) return;
-  if(curIndex() === mix.tracks.length - 1){ mix.continued = true; makeMix('continue', { append:true }); }
+  if(!cfg.autoContinue || !mix || busy || document.hidden) return;
+  const ci = curIndex();
+  if(ci < 0) return;
+  if(mix.tracks.length - ci <= MIX_KEEP) queueNextSet();
+}
+async function resumeDJ(){
+  if(!mix || busy) return;
+  banner(''); nextContinueAt = 0;
+  const before = mix.tracks.length;
+  await makeMix('continue', { append:true });
+  if(mix && mix.tracks.length > before){
+    try{ await sp('POST', '/me/player/next'); setTimeout(tick, 800); }catch(e){ handleError(e); }
+  }
 }
 // I brani saltati nei primi 30 secondi non compaiono nella cronologia di Spotify: lo usiamo per accorgerci dei salti fatti mentre l’app era in background.
 async function reconcile(){
@@ -1057,8 +1157,8 @@ function handleError(e){
   const logb = '<button class="btn ghost small" id="bLog">Vedi registro</button>';
   if(e.code === 'QUOTA'){
     banner('<p>' + esc(e.message) + '</p><div class="row">' + logb + '</div>');
-  }else if(e.code === 'NO_DEVICE' || (e.status === 404 && /device/i.test(e.message))){
-    banner('<p>Non vedo il tuo iPhone su Spotify. Apri l’app Spotify, fai partire un brano per un secondo, poi torna qui.</p><div class="row"><a class="btn small" href="spotify://">Apri Spotify</a>' + retry.replace('btn small', 'btn ghost small') + '</div>');
+  }else if(e.code === 'NO_DEVICE' || e.status === 404){
+    banner('<p>' + esc(e.code === 'NO_DEVICE' ? e.message : 'Nessun dispositivo Spotify attivo. Apri l’app Spotify sull’iPhone, avvia un brano per qualche secondo, poi riprova.') + '</p><div class="row"><a class="btn small" href="spotify://">Apri Spotify</a>' + retry.replace('btn small', 'btn ghost small') + '</div>');
   }else if(e.status === 403){
     banner('<p>Spotify ha rifiutato la richiesta (403). Controlla che l’app sia in modalità Personal, che il suo proprietario abbia Premium e che il tuo account sia tra gli utenti autorizzati.</p><div class="row">' + logb + '</div>');
   }else if(e.code === 'NOAUTH'){
@@ -1152,19 +1252,60 @@ const PROV = {
 function syncProv(){
   const p = $('#fProv').value; $('#provHelp').textContent = PROV[p].help; $('#fModel').placeholder = PROV[p].model; $('#baseRow').hidden = p !== 'custom';
 }
+function renderDeviceOptions(list){
+  const sel = $('#fDevice'); if(!sel) return;
+  const val = cfg.device || '';
+  let h = '<option value="">Automatico (dispositivo attivo)</option><option value="smartphone">iPhone / smartphone</option>';
+  const seen = new Set(['', 'smartphone']);
+  (list || []).forEach(d => {
+    if(!d || !d.id || d.is_restricted) return;
+    seen.add(d.id);
+    h += '<option value="' + esc(d.id) + '" data-name="' + esc(d.name || '') + '" data-type="' + esc(d.type || '') + '">' +
+      esc(d.name || 'Dispositivo') + (d.type ? ' (' + esc(d.type) + ')' : '') + (d.is_active ? ' · attivo' : '') + '</option>';
+  });
+  if(val && !seen.has(val)){
+    h += '<option value="' + esc(val) + '" data-name="' + esc(cfg.deviceName || '') + '" data-type="' + esc(cfg.deviceType || '') + '">' +
+      esc(cfg.deviceName || 'Dispositivo salvato') + ' (non disponibile ora)</option>';
+  }
+  sel.innerHTML = h;
+  sel.value = val;
+  if(sel.value !== val) sel.value = '';
+}
+async function refreshDevices(){
+  const help = $('#devHelp'); if(!help) return;
+  if(!tok){ help.textContent = 'Collega Spotify per vedere i dispositivi.'; return; }
+  help.textContent = 'Cerco i dispositivi Spotify…';
+  try{
+    const r = await sp('GET', '/me/player/devices');
+    devCache = null;
+    const list = ((r && r.devices) || []);
+    renderDeviceOptions(list);
+    const d = list.filter(x => x && x.id && !x.is_restricted);
+    help.textContent = d.length
+      ? 'Disponibili ora: ' + d.map(x => x.name + (x.is_active ? ' (attivo)' : '')).join(', ') + '. Per suonare sull’iPhone tieni aperta l’app Spotify sul telefono (anche in background).'
+      : 'Nessun dispositivo visibile: apri l’app Spotify e avvia un brano, poi riprova.';
+  }catch(e){
+    help.textContent = e.code === 'QUOTA' ? e.message : ('Non riesco a leggere i dispositivi: ' + (e.message || e));
+  }
+}
 function openSettings(){
   if($('#settings').open) return;
   $('#fRedirect').value = REDIRECT; $('#fClient').value = cfg.clientId; $('#fProv').value = cfg.provider; $('#fKey').value = cfg.apiKey;
   $('#fModel').value = cfg.model; $('#fBase').value = cfg.baseUrl; $('#fNov').value = cfg.novelty; $('#novOut').textContent = cfg.novelty + '%'; $('#fAuto').checked = cfg.autoContinue;
-  $('#fNotes').value = cfg.notes; $('#fLbUser').value = cfg.lbUser; profStat();
+  $('#fNotes').value = cfg.notes; $('#fLbUser').value = cfg.lbUser; renderDeviceOptions([]); $('#devHelp').textContent = ''; profStat();
   $('#fLog').value = LOG.join('\n');
   $('#quotaNote').textContent = quotaBlocked('general') ? quotaMsg('general') : ('Ricerche Spotify oggi: ' + searchDay().n + '/' + SEARCH_PER_DAY + (quotaBlocked('search') ? ' (in pausa, uso i tuoi brani)' : ''));
   syncProv(); $('#settings').showModal(); $('#fLog').scrollTop = 1e6;
+  refreshDevices();
 }
 function readSettings(){
   cfg.clientId = $('#fClient').value.trim(); cfg.provider = $('#fProv').value; cfg.apiKey = $('#fKey').value.trim();
   cfg.model = $('#fModel').value.trim(); cfg.baseUrl = $('#fBase').value.trim(); cfg.novelty = +$('#fNov').value; cfg.autoContinue = $('#fAuto').checked;
   cfg.notes = $('#fNotes').value.trim().slice(0, 500); cfg.lbUser = $('#fLbUser').value.trim(); extWarned = false;
+  const dv = $('#fDevice'), dop = dv && dv.options ? dv.options[dv.selectedIndex] : null;
+  const nd = dv ? dv.value : '', nn = dop ? (dop.dataset.name || (nd === 'smartphone' ? 'iPhone / smartphone' : '')) : (nd === 'smartphone' ? 'iPhone / smartphone' : ''), nt = dop ? (dop.dataset.type || '') : '';
+  if(nd !== cfg.device || nn !== cfg.deviceName) devCache = null;
+  cfg.device = nd; cfg.deviceName = nn; cfg.deviceType = nt;
   $('#novOut').textContent = cfg.novelty + '%'; saveCfg(); renderSetup(); renderPlatter();
 }
 function wire(){
@@ -1172,6 +1313,8 @@ function wire(){
   $('#closeSettings').onclick = () => { readSettings(); $('#settings').close(); };
   $('#settings').addEventListener('close', () => { readSettings(); });
   ['fClient','fKey','fModel','fBase','fNov','fAuto','fNotes','fLbUser'].forEach(id => $('#' + id).addEventListener('input', readSettings));
+  $('#fDevice').addEventListener('change', readSettings);
+  $('#btnDevices').onclick = refreshDevices;
   $('#fProv').addEventListener('change', () => { syncProv(); readSettings(); });
   $('#btnCopyLog').onclick = async () => { try{ await navigator.clipboard.writeText(LOG.join('\n')); toast('Registro copiato'); }catch{ $('#fLog').select(); toast('Selezionato: copialo a mano'); } };
   $('#copyRedirect').onclick = async () => { try{ await navigator.clipboard.writeText(REDIRECT); toast('Indirizzo copiato'); }catch{ $('#fRedirect').select(); toast('Selezionato: copialo a mano'); } };
