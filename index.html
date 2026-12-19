@@ -166,7 +166,7 @@ dialog a{color:var(--lemon)}
   <p class="h">Tutto resta salvato solo su questo telefono.</p>
 
   <h3>Spotify</h3>
-  <p class="h">Crea una app gratuita su <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a> e usa questo indirizzo come Redirect URI (identico, con lo slash finale). Se avevi già collegato Spotify con una versione precedente, premi <b>Scollega</b> e poi <b>Collega Spotify</b>: servono i nuovi permessi per playlist e artisti seguiti.</p>
+  <p class="h">Crea una app gratuita su <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a> e usa questo indirizzo come Redirect URI (identico, con lo slash finale). Se avevi già collegato Spotify con una versione precedente, premi <b>Scollega</b> e poi <b>Collega Spotify</b>: servono i nuovi permessi per leggere e creare playlist, vedere gli artisti seguiti e comandare la riproduzione.</p>
   <label class="f">Redirect URI<input id="fRedirect" readonly></label>
   <div class="rowb"><button class="btn ghost small" id="copyRedirect">Copia indirizzo</button></div>
   <label class="f">Client ID<input id="fClient" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="32 caratteri"></label>
@@ -243,7 +243,7 @@ const fmtT = ms => { const s = Math.max(0, Math.round(ms / 1000)); return Math.f
 
 /* ============ stato ============ */
 const REDIRECT = location.origin + location.pathname.replace(/index\.html$/, '');
-const SCOPES = 'user-read-private user-top-read user-read-recently-played user-library-read user-follow-read playlist-read-private playlist-read-collaborative user-read-playback-state user-read-currently-playing user-modify-playback-state';
+const SCOPES = 'user-read-private user-top-read user-read-recently-played user-library-read user-follow-read playlist-read-private playlist-read-collaborative playlist-modify-private user-read-playback-state user-read-currently-playing user-modify-playback-state';
 const GROQ_DEFAULT = 'openai/gpt-oss-120b';   // Llama 3.3 70B su Groq ora è solo Enterprise
 const MIX_SIZE = 22;      // brani richiesti all'IA (alcuni vengono scartati se non esistono su Spotify)
 const MIX_KEEP = 16;      // brani tenuti nel mix
@@ -528,7 +528,7 @@ async function buildProfile(force){
 
   // playlist create da te: nomi e un assaggio di brani
   const total = p => ((p.items && p.items.total) != null ? p.items.total : (p.tracks && p.tracks.total)) || 0;
-  const mine = items(pls).filter(p => p && me && p.owner && p.owner.id === me.id && total(p) >= 8).slice(0, 3);
+  const mine = items(pls).filter(p => p && p.id !== plId && me && p.owner && p.owner.id === me.id && total(p) >= 8).slice(0, 3);
   const plRes = await Promise.all(mine.map(p => q('/playlists/' + p.id + '/items', { limit:50 })));
   const plTracks = plRes.map(x => items(x).map(i => i && (i.item || i.track)).filter(okT));
   const playlists = mine.map((p, i) => ({ name: p.name, tracks: plTracks[i].map(fmt) }));
@@ -863,6 +863,38 @@ function fillFromPool(taken, need){
 
 /* ============ riproduzione ============ */
 let devCache = null;
+let plId = store.get('dj.pl', '');
+function playlistUri(){ return plId ? 'spotify:playlist:' + plId : ''; }
+function needScopeErr(){
+  return Object.assign(new Error('Per riprodurre il set nell’ordine giusto mi serve il permesso di creare una playlist privata. Tocca “Ricollega Spotify” (una volta sola) e riprova.'), { code:'NEED_SCOPE', status:403 });
+}
+// Una playlist privata "DJ AI mode" è il contesto di riproduzione: Spotify la suona nell'ordine esatto
+// anche quando l'app è in background, e i set successivi vengono accodati aggiungendoli in fondo.
+async function ensurePlaylist(forceNew){
+  if(plId && !forceNew) return plId;
+  try{
+    const r = await sp('POST', '/me/playlists', { name:'DJ AI mode', description:'Set generati dal DJ AI mode', public:false });
+    if(!r || !r.id) throw new Error('Spotify non ha creato la playlist');
+    plId = r.id; store.set('dj.pl', plId);
+    return plId;
+  }catch(e){
+    if(e && e.status === 403 && e.code !== 'QUOTA') throw needScopeErr();
+    throw e;
+  }
+}
+async function playlistWrite(method, uris){
+  for(let attempt = 0; attempt < 2; attempt++){
+    const id = await ensurePlaylist(attempt > 0);
+    try{ return await sp(method, '/playlists/' + id + '/items', { uris }); }
+    catch(e){
+      if(e && e.status === 404 && attempt === 0){ plId = ''; store.del('dj.pl'); continue; }  // playlist cancellata: la ricreo
+      if(e && e.status === 403 && e.code !== 'QUOTA') throw needScopeErr();
+      throw e;
+    }
+  }
+}
+const setPlaylistItems = uris => playlistWrite('PUT', uris);   // sostituisce l'intera scaletta
+const addPlaylistItems = uris => playlistWrite('POST', uris);  // aggiunge in fondo, nell'ordine dato
 function noDeviceErr(){
   const m = cfg.device
     ? 'Non riesco ad attivare ' + (cfg.deviceName || 'il dispositivo scelto') + '. Apri l’app Spotify lì (e tienila aperta), avvia un brano per un secondo e riprova.'
@@ -886,10 +918,14 @@ async function pickDevice(force){
   devCache = { dev, ts: Date.now() };
   return dev;
 }
-async function startPlayback(uris){
+async function startPlayback(uris, opts){
+  opts = opts || {};
+  const body = opts.contextUri
+    ? Object.assign({ context_uri: opts.contextUri }, opts.offset != null ? { offset: { position: opts.offset } } : {})
+    : { uris };
   let dev = await pickDevice();
   const explicit = !!cfg.device;
-  const playOn = id => sp('PUT', '/me/player/play', { uris }, id ? { device_id: id } : null);
+  const playOn = id => sp('PUT', '/me/player/play', body, id ? { device_id: id } : null);
   try{
     if(dev.is_active && !explicit){
       // Dispositivo attivo: niente device_id (comportamento consigliato da Spotify, evita 404 inutili).
@@ -903,11 +939,11 @@ async function startPlayback(uris){
         devCache = null;
         await sp('PUT', '/me/player', { device_ids:[dev.id], play:false });
         await sleep(700);
-        await sp('PUT', '/me/player/play', { uris });
+        await sp('PUT', '/me/player/play', body);
       }
     }
   }catch(e){
-    if(e.code === 'NO_DEVICE' || e.code === 'QUOTA' || e.code === 'NOAUTH' || e.status === 401 || e.status === 403) throw e;
+    if(e.code === 'NO_DEVICE' || e.code === 'QUOTA' || e.code === 'NOAUTH' || e.code === 'NEED_SCOPE' || e.status === 401 || e.status === 403) throw e;
     if(e.status === 404) throw noDeviceErr();
     throw e;
   }
@@ -923,6 +959,7 @@ async function makeMix(reason, opts){
   try{
     if(quotaBlocked('general')) throw Object.assign(new Error(quotaMsg('general')), { status:429, code:'QUOTA', scope:'general' });
     await pickDevice();          // se non c'è un dispositivo Spotify attivo lo dico subito, senza sprecare IA e ricerche
+    await ensurePlaylist();      // verifica subito il permesso playlist (altrimenti niente IA sprecata)
     mixSearchLeft = SEARCH_PER_MIX;
     log('mix: ' + reason + ' (ricerche max ' + mixSearchLeft + ', oggi ' + searchDay().n + '/' + SEARCH_PER_DAY + ')');
     status('Ascolto i tuoi gusti…');
@@ -972,22 +1009,17 @@ async function makeMix(reason, opts){
     st.recent = st.recent.slice(-300); saveSt();
 
     if(append && mix){
-      // Mette in coda il prossimo set, nell'ordine esatto della lista.
+      // Aggiunge il prossimo set in fondo alla playlist, nell'ordine esatto della lista.
       status('Preparo il prossimo set in coda…');
-      let queued = 0;
-      try{
-        for(const t of tracks){ await sp('POST', '/me/player/queue', null, { uri: t.uri }); queued++; await sleep(100); }
-      }catch(e){
-        if(queued){ const part = tracks.slice(0, queued); part.forEach(t => t.section = title); mix.tracks.push(...part); saveMix(); }
-        throw e;
-      }
+      await addPlaylistItems(tracks.map(t => t.uri));
       tracks.forEach(t => t.section = title);
       mix.tracks.push(...tracks); saveMix();
       nextContinueAt = 0;
       toast('In coda: ' + title);
     }else{
       status('Parte il set…');
-      await startPlayback(tracks.map(t => t.uri));
+      await setPlaylistItems(tracks.map(t => t.uri));
+      await startPlayback(null, { contextUri: playlistUri(), offset: 0 });
       mix = { id: Date.now(), title, intro: String(meta.intro || ''), vibe: String(meta.vibe || ''), startedAt: Date.now(), tracks, skipped:[], full:[] };
       saveMix(); last = null; skipStreak = 0; now = null; unknownNoticed = false; nextContinueAt = 0;
       setTimeout(tick, 1500);
@@ -1084,7 +1116,12 @@ async function resumeDJ(){
   const before = mix.tracks.length;
   await makeMix('continue', { append:true });
   if(mix && mix.tracks.length > before){
-    try{ await sp('POST', '/me/player/next'); setTimeout(tick, 800); }catch(e){ handleError(e); }
+    try{
+      // Riparte dal primo brano del nuovo set, dentro la playlist del DJ.
+      await setPlaylistItems(mix.tracks.map(t => t.uri));
+      await startPlayback(null, { contextUri: playlistUri(), offset: before });
+      last = null; setTimeout(tick, 1200);
+    }catch(e){ handleError(e); }
   }
 }
 // I brani saltati nei primi 30 secondi non compaiono nella cronologia di Spotify: lo usiamo per accorgerci dei salti fatti mentre l’app era in background.
@@ -1134,7 +1171,12 @@ function dislikeTrack(t){
 }
 async function playFrom(i){
   if(!mix || busy) return;
-  try{ last = null; await startPlayback(mix.tracks.slice(i).map(t => t.uri)); setTimeout(tick, 1200); }
+  try{
+    last = null;
+    await setPlaylistItems(mix.tracks.map(t => t.uri));
+    await startPlayback(null, { contextUri: playlistUri(), offset: i });
+    setTimeout(tick, 1200);
+  }
   catch(e){ handleError(e); }
 }
 
@@ -1157,6 +1199,8 @@ function handleError(e){
   const logb = '<button class="btn ghost small" id="bLog">Vedi registro</button>';
   if(e.code === 'QUOTA'){
     banner('<p>' + esc(e.message) + '</p><div class="row">' + logb + '</div>');
+  }else if(e.code === 'NEED_SCOPE'){
+    banner('<p>' + esc(e.message) + '</p><div class="row"><button class="btn small" id="bRelogin">Ricollega Spotify</button>' + logb + '</div>');
   }else if(e.code === 'NO_DEVICE' || e.status === 404){
     banner('<p>' + esc(e.code === 'NO_DEVICE' ? e.message : 'Nessun dispositivo Spotify attivo. Apri l’app Spotify sull’iPhone, avvia un brano per qualche secondo, poi riprova.') + '</p><div class="row"><a class="btn small" href="spotify://">Apri Spotify</a>' + retry.replace('btn small', 'btn ghost small') + '</div>');
   }else if(e.status === 403){
@@ -1167,6 +1211,7 @@ function handleError(e){
     banner('<p>' + esc(e.message || 'Qualcosa è andato storto') + '</p><div class="row">' + retry + logb + '</div>');
   }
   const r = $('#bRetry'); if(r) r.onclick = () => makeMix(mix ? 'again' : 'first');
+  const rl = $('#bRelogin'); if(rl) rl.onclick = () => { tok = null; store.del('dj.tok'); plId = ''; store.del('dj.pl'); render(); login(); };
   const l = $('#bLog'); if(l) l.onclick = openSettings;
 }
 const KIND = { known:'tuo', familiar:'artista tuo', discovery:'scoperta' };
@@ -1319,7 +1364,7 @@ function wire(){
   $('#btnCopyLog').onclick = async () => { try{ await navigator.clipboard.writeText(LOG.join('\n')); toast('Registro copiato'); }catch{ $('#fLog').select(); toast('Selezionato: copialo a mano'); } };
   $('#copyRedirect').onclick = async () => { try{ await navigator.clipboard.writeText(REDIRECT); toast('Indirizzo copiato'); }catch{ $('#fRedirect').select(); toast('Selezionato: copialo a mano'); } };
   $('#btnLogin').onclick = () => { readSettings(); login(); };
-  $('#btnLogout').onclick = () => { tok = null; store.del('dj.tok'); now = null; last = null; render(); toast('Spotify scollegato'); };
+  $('#btnLogout').onclick = () => { tok = null; store.del('dj.tok'); plId = ''; store.del('dj.pl'); devCache = null; now = null; last = null; render(); toast('Spotify scollegato'); };
   $('#btnProfile').onclick = async () => { try{ toast('Rileggo i tuoi gusti…'); profile = await buildProfile(true); profStat(); toast('Gusti aggiornati'); }catch(e){ toast(e.message); } };
   $('#btnReset').onclick = () => { st = { recent:[], history:[], fb:[], likes:[], dislikes:[] }; saveSt(); mix = null; store.del('dj.mix'); store.del('dj.res'); for(const k of Object.keys(resCache)) delete resCache[k]; render(); toast('Cronologia azzerata'); };
   $('#platter').onclick = () => { if(!ready()){ openSettings(); return; } makeMix(mix ? 'again' : 'first'); };
